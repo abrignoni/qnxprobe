@@ -18879,21 +18879,12 @@ class NandDataView:
     data the dump holds `spare` bytes of spare (OOB) area, which a chip-off
     reader captures and a filesystem never sees. UBI and JFFS2 lay their
     structures across pages, so they are read through this view; YAFFS reads
-    the spare itself and needs no view.
+    the spare itself and needs no view."""
 
-    With `cw` set, the spare is not kept after the page but split after each
-    `cw`-byte codeword: a page of 2048 with 64 spare and cw 512 is stored as
-    four runs of 512 data bytes each followed by 16 spare bytes. Qualcomm NAND
-    controllers write pages this way (the ECC for each codeword follows it), so
-    a raw dump from a Qualcomm phone holds its data in that layout."""
-
-    def __init__(self, fh, base, size, page, spare, cw=0):
+    def __init__(self, fh, base, size, page, spare):
         self.fh, self.base, self.page, self.spare = fh, base, page, spare
-        self.cw = cw
-        self.cw_spare = spare // (page // cw) if cw else 0
         self.size = (size // (page + spare)) * page
         self.name = getattr(fh, "name", "")
-        self.geometry = (page, spare, cw) if cw else (page, spare)
         self._pos = 0
 
     def seek(self, offset, whence=0):
@@ -18911,15 +18902,8 @@ class NandDataView:
         pos, end = self._pos, min(self._pos + n, self.size)
         while pos < end:
             pg, off = divmod(pos, self.page)
-            at = self.base + pg * (self.page + self.spare)
-            if self.cw:
-                c, off_in = divmod(off, self.cw)
-                take = min(self.cw - off_in, end - pos)
-                at += c * (self.cw + self.cw_spare) + off_in
-            else:
-                take = min(self.page - off, end - pos)
-                at += off
-            chunk = read_at(self.fh, at, take)
+            take = min(self.page - off, end - pos)
+            chunk = read_at(self.fh, self.base + pg * (self.page + self.spare) + off, take)
             out += chunk
             if len(chunk) < take:
                 break
@@ -18930,25 +18914,11 @@ class NandDataView:
 
 def nand_views(fh, base, size):
     """(page, spare, view) for each common NAND geometry whose whole pages fill
-    the region exactly, the same geometries the YAFFS layout search tries.
-    Each geometry is tried twice: spare after the page, then spare split after
-    every 512-byte codeword (the Qualcomm controller layout)."""
+    the region exactly, the same geometries the YAFFS layout search tries."""
     for page, spare in YAFFS_GEOMETRIES:
         if size and size % (page + spare) == 0:
             yield page, spare, NandDataView(fh, base, size, page, spare)
-            k = page // 512
-            if k > 1 and page % 512 == 0 and spare % k == 0:
-                yield page, spare, NandDataView(fh, base, size, page, spare, cw=512)
 
-
-def nand_words(geo):
-    """The report's words for a NAND geometry found by nand_views."""
-    if len(geo) > 2:
-        return (f"a raw dump: {geo[0]}-byte pages, each {geo[2]}-byte codeword followed by "
-                f"{geo[1] // (geo[0] // geo[2])} spare bytes ({geo[1]} per page), "
-                "read with the spare stripped")
-    return (f"a raw dump: {geo[0]}-byte pages each followed by {geo[1]} spare bytes, "
-            "read with the spare stripped")
 
 # ---------------------------------------------------------------------------
 # Qualcomm EFS2 (as used by LG feature phones of the LG440G family)
@@ -20061,7 +20031,7 @@ class Jffs2Walker:
                 good = trial.stats["inode"] + trial.stats["dirent"]
                 if trial.stats["bad"] < best[1] and good >= best[0]:
                     best = (good, trial.stats["bad"], trial)
-                    trial.nand = view.geometry
+                    trial.nand = (page, spare)
             if best[2] is not None:
                 self.__dict__.update(best[2].__dict__)
         self._resolved = {}
@@ -20713,7 +20683,7 @@ def jffs2_filesystems(fh, base, size):
 
     def image_offset(view_off):
         if w.nand:
-            pg, spare = w.nand[:2]
+            pg, spare = w.nand
             return (view_off // pg) * (pg + spare)
         return view_off
     # Each piece opens at the first unit holding its own nodes, so a piece holds
@@ -20791,7 +20761,7 @@ def identify_jffs2(fh, base, size=None):
                 continue
             rank = (trial.stats["inode"] + trial.stats["dirent"], -trial.stats["bad"])
             if best is None or rank > best[0]:
-                trial.nand = view.geometry
+                trial.nand = (page, spare)
                 best = (rank, trial)
         if best is None:
             return None
@@ -20803,7 +20773,8 @@ def identify_jffs2(fh, base, size=None):
     comps = sorted(k[6:] for k, v in s.items() if k.startswith("compr_") and v)
     lines = [
         f"byte order   {'little' if w.endian == '<' else 'big'} endian",
-    ] + ([f"NAND         {nand_words(w.nand)}"] if w.nand else []) + [
+    ] + ([f"NAND         a raw dump: {w.nand[0]}-byte pages each followed by {w.nand[1]} "
+          "spare bytes, read with the spare stripped"] if w.nand else []) + [
         f"nodes        {s['valid']:,} with a valid header: {s['inode']:,} inode, "
         f"{s['dirent']:,} directory entry, {s['obsolete']:,} marked obsolete",
         f"entries      {w.linked:,} name{'' if w.linked == 1 else 's'} linked from the root, "
@@ -21240,7 +21211,7 @@ class UbiWalker:
                 except UbiUnreadable:
                     continue
                 if trial.vtbl_ok:
-                    self.ubi, self.nand = trial, view.geometry
+                    self.ubi, self.nand = trial, (page, spare)
                     break
         # A dump that ends inside a page is a whole number of pages in no geometry.
         # Each is tried again over the whole pages that are there, and the part of a
@@ -21453,7 +21424,8 @@ def identify_ubi(fh, base, size=None):
         f"image_seq    {u.image_seq:#010x}",
     ]
     if w.nand:
-        lines.insert(0, f"NAND         {nand_words(w.nand)}")
+        lines.insert(0, f"NAND         a raw dump: {w.nand[0]}-byte pages each followed by "
+                        f"{w.nand[1]} spare bytes, read with the spare stripped")
     for vol, view, walker, kind in w.inner:
         lines.append(f"volume {vol['id']:<5} {vol['name'] or '(no name)'}: "
                      f"{UBI_VOL_NAMES.get(vol['type'], 'unknown')}, {human(view.size)}, {kind}"
@@ -63563,33 +63535,18 @@ def self_test():
             import gzip as _gz, io as _io, random as _rnd, hashlib as _hl
             r = _rnd.Random(11)
 
-            def _with_oob(data, page=2048, spare=64, cw=0):
-                # cw: spare split after each cw-byte codeword (Qualcomm layout)
+            def _with_oob(data, page=2048, spare=64):
                 out = bytearray()
                 for at in range(0, len(data), page):
                     pg = data[at:at + page].ljust(page, b"\xff")
-                    used = bool(pg.strip(b"\xff"))
-                    if not cw:
-                        out += pg + b"\xff\xff" + (r.randbytes(spare - 2) if used
-                                                     else b"\xff" * (spare - 2))
-                        continue
-                    k = page // cw
-                    for c in range(k):
-                        s = spare // k
-                        out += pg[c * cw:(c + 1) * cw] + (r.randbytes(s) if used else b"\xff" * s)
+                    out += pg + b"\xff\xff" + (r.randbytes(spare - 2) if pg.strip(b"\xff")
+                                                 else b"\xff" * (spare - 2))
                 return bytes(out)
 
-            for label, raw, prefix, lst, cw, want_geo in (
-                    ("UBI", _gz.open(ubf, "rb").read(), "rootfs_data/", "ubifs.src.sha256",
-                     0, (2048, 64)),
-                    ("JFFS2", padto(_gz.open(jff, "rb").read(), 65536), "", "jffs2.src.sha256",
-                     0, (2048, 64)),
-                    ("UBI (spare after each 512-byte codeword)", _gz.open(ubf, "rb").read(),
-                     "rootfs_data/", "ubifs.src.sha256", 512, (2048, 64, 512)),
-                    ("JFFS2 (spare after each 512-byte codeword)",
-                     padto(_gz.open(jff, "rb").read(), 65536), "", "jffs2.src.sha256",
-                     512, (2048, 64, 512))):
-                dump = _with_oob(raw, cw=cw)
+            for label, raw, prefix, lst in (
+                    ("UBI", _gz.open(ubf, "rb").read(), "rootfs_data/", "ubifs.src.sha256"),
+                    ("JFFS2", padto(_gz.open(jff, "rb").read(), 65536), "", "jffs2.src.sha256")):
+                dump = _with_oob(raw)
                 vols = volumes(_io.BytesIO(dump), len(dump))
                 w = vols[0].get("walker") if len(vols) == 1 else None
                 want = {}
@@ -63602,7 +63559,7 @@ def self_test():
                 okn = sum(1 for pth, digest in want.items() if pth in got and _hl.sha256(
                     b"".join(w.read_file(*got[pth]))).hexdigest() == digest)
                 geo = getattr(w, "nand", None)
-                ocond = okn == len(want) and geo == want_geo
+                ocond = okn == len(want) and geo == (2048, 64)
                 if not ocond:
                     ok = False
                 print(f"  [{'PASS' if ocond else 'FAIL'}] {label} in a raw NAND dump with its "
