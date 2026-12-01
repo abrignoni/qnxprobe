@@ -19470,7 +19470,10 @@ class Efs2Volume:
             if 0 < used <= EFS2_PAGE - 18 and pg[20:21] == b"d":
                 n, off, data = 0, 0, pg[18:18 + used]
                 while off + 2 <= len(data):
-                    off += 2 + data[off] + data[off + 1]
+                    step = 2 + data[off] + data[off + 1]
+                    if off + step > len(data):
+                        break                        # as _walk: a record past the node is not counted
+                    off += step
                     n += 1
                 nodes[c] = (prev, nxt, n)
                 pointed.add(nxt)
@@ -19528,17 +19531,20 @@ class Efs2Volume:
         """(files with a data cluster that does not resolve, files counted): every
         inode file the directory names, read through the page table, not sampled"""
         bad = n = 0
-        seen = set()
+        seen, parents = set(), {p for p, _nm, _md in self.records}
         for _p, _nm, md in self.records:
             if md[:1] != b"i" or len(md) < 5:
                 continue
             ino = struct.unpack_from("<I", md, 1)[0]
-            nd = self.inode(ino)
-            if ino in seen or nd is None or nd["mode"] & S_IFMT == S_IFDIR:
+            if ino in seen:
                 continue
             seen.add(ino)
+            why = self.inode_why(ino)
+            nd = self.inode(ino)
+            if (why is None and nd is not None and nd["mode"] & S_IFMT == S_IFDIR) or ino in parents:
+                continue
             n += 1
-            bad += self.inode_why(ino) is not None or self.missing_clusters(nd)[1] is not None
+            bad += why is not None or nd is None or self.missing_clusters(nd)[1] is not None
         return bad, n
 
 
@@ -19669,9 +19675,10 @@ class Efs2Walker:
         if nd is None:
             return None
         if self.vol.inode_why(node):
-            # the inode may be a neighbour's: its type, permissions and time are
-            # not reported; its size is kept so the row is SHORT with the reason
-            return (S_IFDIR, 0, 0) if node in self._dirs else (S_IFREG, nd["size"], 0)
+            # the inode may be a neighbour's, so nothing is taken from it: a folder
+            # the directory records name is still walked, and a file is left to
+            # unread_entries(), which the export records as FAILED
+            return (S_IFDIR, 0, 0) if node in self._dirs else None
         mode = nd["mode"]
         if mode & S_IFMT == 0:
             mode |= S_IFREG
@@ -19728,8 +19735,9 @@ class Efs2Walker:
 
     def unread_entries(self):
         """[(path, inode)] of every name the directory records hold whose inode the
-        page table does not map. collect() passes over these, so the export
-        records them from here."""
+        page table does not map, or whose inode page sits in a block placed by the
+        bad-block guess (folders excepted, see entry()). collect() passes over
+        these, so the export records them from here."""
         name_of, parent_of = {}, {}
         for par, lst in self._children.items():
             for nm, n in lst:
@@ -19738,7 +19746,8 @@ class Efs2Walker:
         out = []
         for par, lst in self._children.items():
             for nm, n in lst:
-                if n < 0 or self.vol.inode(n) is not None:
+                if n < 0 or (self.vol.inode(n) is not None
+                              and (n in self._dirs or not self.vol.inode_why(n))):
                     continue
                 parts, at, hops = [nm], par, 0
                 while at != self.root and at in name_of and hops < 4096:
@@ -63909,8 +63918,15 @@ def self_test():
                     ggot[pth] = b"".join(gw.read_file(node, sz))
                     if pth == "gap.bin":
                         gnode, gsz = node, sz
-                if any(ggot.get(k) != v for k, v in g_want.items() if k != "gap.bin") or gnode is None:
+                if any(ggot.get(k) != v for k, v in g_want.items() if k != "gap.bin"):
                     gap_bad.append((kind_g, gb, "other files"))
+                    continue
+                if gnode is None:
+                    # an inode page in a guessed block: not listed, recorded as FAILED
+                    if kind_g == "inode" and any(p_ == "gap.bin" for p_, _i in gw.unread_entries()):
+                        gap_res[kind_g].append("failed")
+                    else:
+                        gap_bad.append((kind_g, gb, "gap.bin neither listed nor recorded"))
                     continue
                 got_g, why_g = ggot["gap.bin"], gw.map_shortfall(gnode)
                 if got_g == g_want["gap.bin"]:
@@ -63923,7 +63939,9 @@ def self_test():
                 if kind_g == "inode":
                     gw.vol.uncertain = set(held) | {gw.vol.pt(gnode >> 4) // 64}
                     forced = b"".join(gw.read_file(gnode, gsz))
-                    if forced != b"" or "inode" not in (gw.map_shortfall(gnode) or ""):
+                    if (forced != b"" or "inode" not in (gw.map_shortfall(gnode) or "")
+                            or gw.entry(gnode) is not None
+                            or ("gap.bin", gnode) not in gw.unread_entries()):
                         gap_bad.append((kind_g, gb, "inode in an uncertain block was read"))
                 if kind_g == "data":
                     gw.vol.uncertain = set()
@@ -63939,8 +63957,8 @@ def self_test():
         print(f"  [{'PASS' if gcond else 'FAIL'}] an EFS2 file whose data, inode or pointer cluster sits between "
               f"a skipped bad block and the nearest evidence is never read from a guessed block: data SHORT "
               f"with the reason in {g_data_short} of 9 placements (want 9), pointer in {g_ptr_short} of 9 "
-              f"(want 1 or more), inode read in {g_inode_read} of 9 and refused each time its block is "
-              f"marked uncertain, the rest not identified, "
+              f"(want 1 or more), inode read in {g_inode_read} of 9 and, each time its block is marked "
+              f"uncertain, not read and recorded as FAILED, the rest not identified, "
               f"problems {gap_bad or 'none'}; control: without the fix, {len(gap_wrong)} data placement(s) "
               f"read bytes that are not the file's (want 1 or more)")
 
@@ -64021,13 +64039,17 @@ def self_test():
             st_paths = [pth for pth, _n, _s, _m in collect(sw2, sw2.root)]
         st_ok = "docs/big.bin" in st_paths and "small.txt" in st_paths and "stale.txt" not in st_paths
         # a page-table page in a block marked uncertain maps nothing a file is read from
+        # (its inode too is mapped by that page, so it is not listed but recorded
+        # as FAILED, and a read of it returns nothing, with the reason)
         tb_short = 0
         if bkind == "efs2":
+            tb_files = [(pth, node, sz) for pth, node, sz, _mt in collect(bw, bw.root) if node >= 0]
             tb_held = bw.vol.uncertain
             bw.vol.uncertain = set(tb_held) | {t // 64 for t in bw.vol.tlist if t != EFS2_NONE}
-            for pth, node, sz, _mt in collect(bw, bw.root):
-                if node >= 0 and b"".join(bw.read_file(node, sz)) == b"" and \
-                        "page-table page" in (bw.map_shortfall(node) or ""):
+            tb_failed = set(bw.unread_entries())
+            for pth, node, sz in tb_files:
+                if ((pth, node) in tb_failed and b"".join(bw.read_file(node, sz)) == b""
+                        and "page-table page" in (bw.map_shortfall(node) or "")):
                     tb_short += 1
             bw.vol.uncertain = tb_held
         bdcond = bd_kinds == [None, None, None] and ov_got == ov_want and st_ok and tb_short == 2
@@ -64036,7 +64058,8 @@ def self_test():
         print(f"  [{'PASS' if bdcond else 'FAIL'}] EFS2 bounds: 32 pages per block identified as {bd_kinds[0]}, "
               f"a table list past its page as {bd_kinds[1]}, version 0x2E as {bd_kinds[2]} (want None for all); "
               f"a next link its node does not confirm is not followed ({'yes' if st_ok else 'NO'}); "
-              f"{tb_short} of 2 inode files SHORT when their page-table page is uncertain; a record running past its "
+              f"{tb_short} of 2 inode files recorded FAILED and read as nothing when their page-table page is "
+              f"uncertain; a record running past its "
               f"node is not listed ({'yes' if 'docs/overrun.cfg' not in ov_got else 'NO'}) and "
               f"{sum(ov_got.get(k) == v for k, v in ov_want.items())} of {len(ov_want)} other files read byte for byte")
 
