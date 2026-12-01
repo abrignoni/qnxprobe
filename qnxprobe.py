@@ -19209,13 +19209,23 @@ def _efs2_block_map(d, base, nblocks, maxskip=12):
     # a step lies somewhere between the last block of evidence before it and
     # the first after it; with nothing to tell where, put it mid-gap
     ev = [b for b in range(nblocks) if len(set(cost[b])) > 1]
+    # Each block with no evidence between the last block of evidence before a
+    # step and the first after it is placed by that guess, not by the data: it
+    # can be read from its neighbour in the dump, and the block at the step is
+    # read from the same dump block as the one before it. Those blocks are
+    # returned as uncertain, and no file's inode, pointers or data are read
+    # from them.
+    uncertain = set()
     for b in range(1, nblocks):
         if shift[b] == shift[b - 1]: continue
         prev = max((e for e in ev if e < b), default=-1)
+        nxt = min((e for e in ev if e >= b), default=nblocks)
+        uncertain.update(range(prev + 1, nxt))
         mid = (prev + 1 + b + 1) // 2
         for x in range(mid, b): shift[x] = shift[b]
+        uncertain.add(mid)
     skips = [b for b in range(1, nblocks) if shift[b] != shift[b - 1]]
-    return [base + b - shift[b] for b in range(nblocks)], skips
+    return [base + b - shift[b] for b in range(nblocks)], skips, uncertain
 
 
 class Efs2Volume:
@@ -19236,9 +19246,10 @@ class Efs2Volume:
         # bad blocks skipped INSIDE EFS2 move the blocks after them up as well:
         # each EFS2 block is placed from the block map, so page numbers line up
         nblk = len(wide) // (64 * EFS2_PAGE)
-        bmap, skips = _efs2_block_map(wide, span, min(length, nblk - span), max(12, span))
+        bmap, skips, uncertain = _efs2_block_map(wide, span, min(length, nblk - span), max(12, span))
         self.table_start, self.start, self.length = start, start - span + bmap[0], length
         self.skips = [b for b in skips if b > 0]
+        self.uncertain = uncertain
         B = 64 * EFS2_PAGE
         self.data = b"".join(wide[x * B:(x + 1) * B] if 0 <= x < nblk else bytes([255]) * B for x in bmap)
         self.layout = getattr(view, "layout", "")
@@ -19324,6 +19335,20 @@ class Efs2Volume:
         p = self.pt(c)
         return None if p == EFS2_NONE else self.page(p)
 
+    def file_page(self, c):
+        """(page, None) for a cluster of a file's inode, pointers or data, or
+        (None, why) when it is not mapped or sits in a block whose place in the
+        dump was guessed (see _efs2_block_map)"""
+        p = self.pt(c)
+        if p == EFS2_NONE:
+            return None, "is not mapped to a page by the page table"
+        if p // 64 in self.uncertain:
+            return None, (f"sits in EFS2 block {p // 64}, between a skipped bad block and the "
+                          "nearest blocks that show where it was, so which dump block holds it "
+                          "is not known")
+        pg = self.page(p)
+        return (pg, None) if pg is not None else (None, "maps past the end of the partition")
+
     def _use(self, s):
         d = self.data
         self.version = struct.unpack_from("<H", d, s + 4)[0]
@@ -19353,14 +19378,28 @@ class Efs2Volume:
                     direct=struct.unpack_from("<13I", pg, o + 0x40),
                     indirect=struct.unpack_from("<3I", pg, o + 0x74))
 
-    def file_clusters(self, nd):
-        """(data clusters in order, pointer clusters read)"""
+    def inode_why(self, ino):
+        """None when the page holding this inode can be read as a file's, else why not"""
+        return self.file_page(ino >> 4)[1]
+
+    def file_clusters(self, nd, why=None):
+        """(data clusters in order, pointer clusters read). Given a list as why,
+        the walk stops at the first pointer cluster that file_page refuses and
+        appends (data clusters found before it, that cluster, the reason), so no
+        later cluster is placed at the wrong offset; without it (the block check)
+        the walk reads every pointer cluster the page table maps."""
         out, meta = [x for x in nd["direct"] if x != EFS2_NONE], [0]
         def walk(c, depth, guard):
-            if guard > 3:
+            if guard > 3 or (why is not None and why):
                 return
             meta[0] += 1
-            pg = self.cluster(c)
+            if why is None:
+                pg = self.cluster(c)
+            else:
+                pg, w = self.file_page(c)
+                if pg is None:
+                    why.append((len(out), c, w))
+                    return
             if pg is None:
                 return
             for x in struct.unpack("<512I", pg):
@@ -19442,11 +19481,14 @@ class Efs2Volume:
 
     def missing_clusters(self, nd):
         """(clusters the file's size needs, index of the first that does not resolve to
-        a page, or None when all do)"""
+        a page the file can be read from, or None when all do)"""
         need = -(-nd["size"] // EFS2_PAGE)
-        cl, _meta = self.file_clusters(nd)
+        stop = []
+        cl, _meta = self.file_clusters(nd, stop)
+        if stop:
+            cl = cl[:stop[0][0]]
         for k in range(need):
-            if k >= len(cl) or self.cluster(cl[k]) is None:
+            if k >= len(cl) or self.file_page(cl[k])[0] is None:
                 return need, k
         return need, None
 
@@ -19464,7 +19506,7 @@ class Efs2Volume:
                 continue
             seen.add(ino)
             n += 1
-            bad += self.missing_clusters(nd)[1] is not None
+            bad += self.inode_why(ino) is not None or self.missing_clusters(nd)[1] is not None
         return bad, n
 
 
@@ -19538,7 +19580,8 @@ def identify_efs2(fh, base, size):
         f"{len(vol.tried)} cop{'y' if len(vol.tried) == 1 else 'ies'} scored, the most consistent used",
         f"directory    {len(vol.records)} records in {vol.nodes_walked} nodes; root inode 0x{vol.root:X}",
         f"block check  {ok} of {n} sampled files: data + pointer clusters = inode block count",
-        "unresolved   {} of {} files have a data cluster the page table does not map to a page; "
+        "unresolved   {} of {} files have an inode, pointer or data cluster the page table does not "
+        "map to a page, or that sits in a block placed by estimate next to a skipped bad block; "
         "they extract SHORT, cut at that cluster".format(*vol.unresolved_files()),
     ]
 
@@ -19593,7 +19636,7 @@ class Efs2Walker:
         if node in self._inline:
             return None
         nd = self.vol.inode(node)
-        if nd is None:
+        if nd is None or self.vol.inode_why(node):
             return None
         return {"modified": (nd["mtime"], 0), "accessed": (nd["atime"], 0),
                 "changed": (nd["ctime"], 0), "created": None}
@@ -19605,22 +19648,33 @@ class Efs2Walker:
         nd = self.vol.inode(node)
         if nd is None:
             return
+        iwhy = self.vol.inode_why(node)
+        if iwhy:
+            self._short[node] = f"the page holding the file's inode {iwhy}; nothing is read"
+            return
         want = min(size, nd["size"]) if size is not None else nd["size"]
-        cl, _meta = self.vol.file_clusters(nd)
+        stop = []
+        cl, _meta = self.vol.file_clusters(nd, stop)
         for k, c in enumerate(cl):
             if want <= 0:
                 break
-            pg = self.vol.cluster(c)
+            if stop and k >= stop[0][0]:
+                break
+            pg, why = self.vol.file_page(c)
             if pg is None:
                 # never padded: the file stops here and is recorded SHORT, with why
-                self._short[node] = (f"cluster {k} of the file (EFS2 cluster {c}) is not mapped "
-                                     "to a page by the page table; the file is cut there")
+                self._short[node] = (f"cluster {k} of the file (EFS2 cluster {c}) {why}; "
+                                     "the file is cut there")
                 return
             yield pg[:want]
             want -= len(pg[:want])
         if want > 0:
-            self._short[node] = (f"the inode lists {len(cl)} data cluster(s), fewer than its "
-                                 f"size of {nd['size']:,} bytes needs; the file is cut there")
+            if stop:
+                self._short[node] = (f"the pointer cluster after data cluster {stop[0][0]} "
+                                     f"(EFS2 cluster {stop[0][1]}) {stop[0][2]}; the file is cut there")
+            else:
+                self._short[node] = (f"the inode lists {len(cl)} data cluster(s), fewer than its "
+                                     f"size of {nd['size']:,} bytes needs; the file is cut there")
 
     def map_shortfall(self, node):
         """why a file read short (see read_file), for the extract table"""
@@ -63645,7 +63699,7 @@ def self_test():
         # it, in the empty stretch between, and the dump padded back to size.
         # EFS2 must be found one block early, the inner skip placed between the
         # blocks of evidence, and every file read back byte for byte.
-        def _efs2_badblock_image():
+        def _efs2_badblock_image(gap_block=None):
             r = _rnd.Random(4471)
             P, N, BLK = 2048, 0xFFFFFFFF, 64
             nblocks, efs_start = 48, 8
@@ -63674,7 +63728,12 @@ def self_test():
             ino[128:256] = inode(0x41ED, 0, 0, [])
             ino[256:384] = inode(0x81A4, len(big), 21, big_cl[:13], 120)
             ino[384:512] = inode(0x81A4, len(small), 1, [130])
+            gap = b"gap file page\n" * 140
+            if gap_block is not None:
+                ino[512:640] = inode(0x81A4, len(gap), 1, [140])
             b2, b12 = 2 * BLK, 12 * BLK
+            if gap_block is not None:
+                put(140, gap_block * BLK, gap)
             put(8, b2, EFS2_INFO_MAGIC + struct.pack("<IIIII", 6, N, 0, 0, 0x90))
             put(9, b2 + 1, ino)
             for k, c in enumerate(big_cl):
@@ -63688,7 +63747,8 @@ def self_test():
                   + rec(0x90, b"docs", b"i" + struct.pack("<I", 0x91))
                   + rec(0x91, b"big.bin", b"i" + struct.pack("<I", 0x92)))
             rb = (rec(0x90, b"small.txt", b"i" + struct.pack("<I", 0x93))
-                  + rec(0x91, b"inline.cfg", b"n" + struct.pack("<H", 0o644) + inline))
+                  + rec(0x91, b"inline.cfg", b"n" + struct.pack("<H", 0o644) + inline)
+                  + (rec(0x90, b"gap.bin", b"i" + struct.pack("<I", 0x94)) if gap_block is not None else b""))
             put(7, b2 + 2, struct.pack("<IIHHIBB", N, 10, len(ra), 0, 0, 0, 0) + ra)      # node A -> B
             put(10, b12, struct.pack("<IIHHIBB", 7, N, len(rb), 0, 0, 0, 0) + rb)         # node B <- A
             table = [N] * 512
@@ -63701,13 +63761,17 @@ def self_test():
                       + struct.pack("<I", tpg))
                 at(spg, sb)
             want = {"docs/big.bin": big, "small.txt": small, "docs/inline.cfg": inline}
+            if gap_block is not None:
+                want["gap.bin"] = gap
             return bytes(data), want
-        bb_data, bb_want = _efs2_badblock_image()
-        bb_raw = _efs2_raw(bb_data, EFS2_LAYOUTS[0][1])
         RB = 64 * EFS2_RAW_PAGE
         drop = (3, 8 + 6)              # chip block 3 (before EFS2), EFS2 block 6 (empty stretch)
-        bb_raw = b"".join(bb_raw[b * RB:(b + 1) * RB] for b in range(len(bb_raw) // RB) if b not in drop)
-        bb_raw += b"\xff" * (RB * len(drop))
+        def _efs2_badblock_raw(data):
+            raw = _efs2_raw(data, EFS2_LAYOUTS[0][1])
+            raw = b"".join(raw[b * RB:(b + 1) * RB] for b in range(len(raw) // RB) if b not in drop)
+            return raw + b"\xff" * (RB * len(drop))
+        bb_data, bb_want = _efs2_badblock_image()
+        bb_raw = _efs2_badblock_raw(bb_data)
         bfh = io.BytesIO(bb_raw)
         bkind = identify_fs(bfh, 0, len(bb_raw))[0]
         bgot, bstart, bskips = {}, None, None
@@ -63724,6 +63788,44 @@ def self_test():
               f"EFS2, one inside): identified as {bkind}, EFS2 found at block {bstart} (want 7), inner skip "
               f"placed before block(s) {bskips} (want one, between blocks 3 and 12), "
               f"{sum(bgot.get(k) == v for k, v in bb_want.items())} of {len(bb_want)} files byte for byte")
+
+        # A file whose data sits in the stretch with no evidence (EFS2 blocks 3
+        # to 11, between blocks 2 and 12) is placed by the mid-gap guess, not by
+        # the data, so it must extract SHORT with the reason, never with bytes
+        # that may be its neighbour's; the other files still read byte for
+        # byte. The control: with the uncertain blocks cleared, at least one of
+        # those placements reads bytes that are not the file's.
+        gap_short, gap_wrong, gap_others = [], [], True
+        for gb in range(3, 12):
+            g_data, g_want = _efs2_badblock_image(gap_block=gb)
+            g_raw = _efs2_badblock_raw(g_data)
+            gfh = io.BytesIO(g_raw)
+            if identify_fs(gfh, 0, len(g_raw))[0] != "efs2":
+                gap_others = False
+                continue
+            gw = walker_for("efs2", gfh, 0, len(g_raw))
+            ggot, gnode = {}, None
+            for pth, node, sz, _mt in collect(gw, gw.root):
+                ggot[pth] = b"".join(gw.read_file(node, sz))
+                if pth == "gap.bin":
+                    gnode, gsz = node, sz
+            gap_others &= all(ggot.get(k) == v for k, v in g_want.items() if k != "gap.bin")
+            gwhy = gw.map_shortfall(gnode) if gnode is not None else None
+            if gnode is not None and ggot["gap.bin"] == b"" and gwhy and "skipped bad block" in gwhy:
+                gap_short.append(gb)
+            if gnode is not None:
+                held = gw.vol.uncertain
+                gw.vol.uncertain = set()
+                if b"".join(gw.read_file(gnode, gsz)) != g_want["gap.bin"]:
+                    gap_wrong.append(gb)
+                gw.vol.uncertain = held
+        gcond = gap_short == list(range(3, 12)) and gap_others and gap_wrong
+        if not gcond:
+            ok = False
+        print(f"  [{'PASS' if gcond else 'FAIL'}] an EFS2 file whose data sits between a skipped bad block "
+              f"and the nearest evidence extracts SHORT with the reason: {len(gap_short)} of 9 placements "
+              f"(blocks 3 to 11), other files byte for byte ({'yes' if gap_others else 'NO'}); control: "
+              f"without the fix, {len(gap_wrong)} placement(s) read bytes that are not the file's (want 1 or more)")
 
         # The controls. Two bits of one byte of one file's stored bytes are
         # flipped in each family's uncompressed image, and exactly that file must
