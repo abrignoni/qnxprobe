@@ -19073,6 +19073,13 @@ def _efs2_partition(view):
     return None
 
 
+def _efs2_tlist_fits(snodes, nreg):
+    """True when a superblock's list of page-table pages (snodes entries after
+    nreg region words) ends inside its own page, so no pointer is read from the
+    page after it"""
+    return 0xC8 + 4 * nreg + 8 + 4 * snodes <= EFS2_PAGE
+
+
 def _efs2_block_map(d, base, nblocks, maxskip=12):
     """EFS2 block b -> dump block, allowing bad blocks INSIDE EFS2.
 
@@ -19112,7 +19119,7 @@ def _efs2_block_map(d, base, nblocks, maxskip=12):
     for o in range(max(0, base - maxskip) * 64 * P, min(len(d), (base + nblocks) * 64 * P) - P + 1, P):
         if d[o + 8:o + 16] != b"EFSSuper": continue
         npp, _dp, snodes, nreg = struct.unpack_from("<HHHH", d, o + 0xC0)
-        if not (0 < snodes <= 1024 and nreg <= 64): continue
+        if not (0 < snodes <= 1024 and nreg <= 64 and _efs2_tlist_fits(snodes, nreg)): continue
         lst = struct.unpack_from("<%dI" % snodes, d, o + 0xC8 + 4 * nreg + 8)
         for k, t in enumerate(lst):
             if t < limit: vers.setdefault(k, set()).add(t)
@@ -19352,11 +19359,16 @@ class Efs2Volume:
     def _use(self, s):
         d = self.data
         self.version = struct.unpack_from("<H", d, s + 4)[0]
-        _ppb, psize, _blocks = struct.unpack_from("<III", d, s + 16)
+        ppb, psize, _blocks = struct.unpack_from("<III", d, s + 16)
         if psize != EFS2_PAGE:
             return f"page size {psize}"
+        if ppb != 64:                                # the block map places 64 pages per block
+            return f"{ppb} pages per block"
         npp, _depth, snodes, nreg = struct.unpack_from("<HHHH", d, s + 0xC0)
-        if not (0 < npp <= 1024 and 0 < snodes <= 1024 and nreg <= 64):
+        # a page-table page holds EFS2_PAGE // 4 entries, and the list of
+        # table pages must end inside the superblock's page
+        if not (0 < npp <= EFS2_PAGE // 4 and 0 < snodes <= 1024 and nreg <= 64
+                and _efs2_tlist_fits(snodes, nreg)):
             return "nand_info out of range"
         self.npp, self.snodes = npp, snodes
         self.tlist = struct.unpack_from("<%dI" % snodes, d, s + 0xC8 + 4 * nreg + 8)
@@ -19414,17 +19426,27 @@ class Efs2Volume:
                 walk(ind, k + 1, 0)
         return out, meta[0]
 
+    def node_page(self, c):
+        """the page of directory node cluster c, or None when it is not mapped
+        or sits in a block whose place in the dump was guessed"""
+        p = self.pt(c)
+        if p == EFS2_NONE or p // 64 in self.uncertain:
+            return None
+        return self.page(p)
+
     def _walk(self, head):
         seen, c, recs = set(), head, []
         while c is not None and c != EFS2_NONE and c not in seen:
             seen.add(c)
-            pg = self.cluster(c)
+            pg = self.node_page(c)
             if pg is None:
                 break
             nxt, used = struct.unpack_from("<IH", pg, 4)
-            data, off = pg[18:18 + used], 0
+            data, off = pg[18:18 + min(used, EFS2_PAGE - 18)], 0
             while off + 2 <= len(data):
                 fl, ml = data[off], data[off + 1]
+                if off + 2 + fl + ml > len(data):
+                    break                            # a record that runs past the node is not read
                 off += 2
                 fd = data[off:off + fl]; off += fl
                 md = data[off:off + ml]; off += ml
@@ -19435,11 +19457,17 @@ class Efs2Volume:
 
     def _records(self):
         nodes, pointed = {}, set()
+        self.nodes_uncertain = 0
         for c in range(len(self.tlist) * self.npp):
             pg = self.cluster(c)
             if pg is None:
                 continue
             prev, nxt, used = struct.unpack_from("<IIH", pg, 0)
+            if self.node_page(c) is None:
+                # a directory node in a block placed by the bad-block guess may be
+                # its neighbour's: counted, not read
+                self.nodes_uncertain += 0 < used <= EFS2_PAGE - 18 and pg[20:21] == b"d"
+                continue
             if 0 < used <= EFS2_PAGE - 18 and pg[20:21] == b"d":
                 n, off, data = 0, 0, pg[18:18 + used]
                 while off + 2 <= len(data):
@@ -19576,6 +19604,10 @@ def identify_efs2(fh, base, size):
          "skips bad blocks (the page table lines up only there)"),
         *([f"bad blocks   skipped by the reader inside EFS2 before EFS2 block(s) "
            f"{', '.join(map(str, vol.skips))}; the blocks after each are placed back"] if vol.skips else []),
+        *([f"uncertain    {len(vol.uncertain)} EFS2 block(s) lie between a skipped bad block and the "
+           f"nearest blocks that show where it was; no file's inode, pointers or data and no "
+           f"directory node are read from them ({vol.nodes_uncertain} directory node(s) not read)"]
+          if vol.uncertain else []),
         f"superblock   version 0x{vol.version:X}, age 0x{vol.age:X}, "
         f"{len(vol.tried)} cop{'y' if len(vol.tried) == 1 else 'ies'} scored, the most consistent used",
         f"directory    {len(vol.records)} records in {vol.nodes_walked} nodes; root inode 0x{vol.root:X}",
@@ -19605,7 +19637,7 @@ class Efs2Walker:
             if md[:1] == b"i" and len(md) >= 5:
                 node = struct.unpack_from("<I", md, 1)[0]
                 nd = vol.inode(node)
-                if nd and nd["mode"] & S_IFMT == S_IFDIR:
+                if nd and nd["mode"] & S_IFMT == S_IFDIR and not vol.inode_why(node):
                     self._dirs.add(node)
             elif md[:1] == b"n" and len(md) >= 3:
                 node = -(len(self._inline) + 1)
@@ -19613,6 +19645,9 @@ class Efs2Walker:
             else:
                 continue
             self._children.setdefault(parent, []).append((name, node))
+        # an inode whose page was placed by the bad-block guess is not read for
+        # its type; it is a directory when the directory records name it as one
+        self._dirs.update(n for n in self._children if n >= 0 and vol.inode_why(n))
 
     def listdir(self, node):
         return list(self._children.get(node, []))
@@ -19626,6 +19661,10 @@ class Efs2Walker:
         nd = self.vol.inode(node)
         if nd is None:
             return None
+        if self.vol.inode_why(node):
+            # the inode may be a neighbour's: its type, permissions and time are
+            # not reported; its size is kept so the row is SHORT with the reason
+            return (S_IFDIR, 0, 0) if node in self._dirs else (S_IFREG, nd["size"], 0)
         mode = nd["mode"]
         if mode & S_IFMT == 0:
             mode |= S_IFREG
@@ -63699,7 +63738,7 @@ def self_test():
         # it, in the empty stretch between, and the dump padded back to size.
         # EFS2 must be found one block early, the inner skip placed between the
         # blocks of evidence, and every file read back byte for byte.
-        def _efs2_badblock_image(gap_block=None):
+        def _efs2_badblock_image(gap_block=None, gap_kind="data", overrun=False):
             r = _rnd.Random(4471)
             P, N, BLK = 2048, 0xFFFFFFFF, 64
             nblocks, efs_start = 48, 8
@@ -63728,12 +63767,22 @@ def self_test():
             ino[128:256] = inode(0x41ED, 0, 0, [])
             ino[256:384] = inode(0x81A4, len(big), 21, big_cl[:13], 120)
             ino[384:512] = inode(0x81A4, len(small), 1, [130])
-            gap = b"gap file page\n" * 140
-            if gap_block is not None:
-                ino[512:640] = inode(0x81A4, len(gap), 1, [140])
+            gap, gap_ino = b"gap file page\n" * 140, 0x94
             b2, b12 = 2 * BLK, 12 * BLK
             if gap_block is not None:
-                put(140, gap_block * BLK, gap)
+                # the file's data, its inode page or its pointer cluster in the gap
+                g = gap_block * BLK
+                if gap_kind == "data":
+                    ino[512:640] = inode(0x81A4, len(gap), 1, [140])
+                    put(140, g, gap)
+                elif gap_kind == "inode":
+                    put(140, b2 + 26, gap)
+                    put(141, g, inode(0x81A4, len(gap), 1, [140]))
+                    gap_ino = 141 << 4
+                else:
+                    ino[512:640] = inode(0x81A4, len(gap), 2, [], 142)
+                    put(140, b2 + 26, gap)
+                    put(142, g, struct.pack("<512I", *([140] + [N] * 511)))
             put(8, b2, EFS2_INFO_MAGIC + struct.pack("<IIIII", 6, N, 0, 0, 0x90))
             put(9, b2 + 1, ino)
             for k, c in enumerate(big_cl):
@@ -63748,7 +63797,11 @@ def self_test():
                   + rec(0x91, b"big.bin", b"i" + struct.pack("<I", 0x92)))
             rb = (rec(0x90, b"small.txt", b"i" + struct.pack("<I", 0x93))
                   + rec(0x91, b"inline.cfg", b"n" + struct.pack("<H", 0o644) + inline)
-                  + (rec(0x90, b"gap.bin", b"i" + struct.pack("<I", 0x94)) if gap_block is not None else b""))
+                  + (rec(0x90, b"gap.bin", b"i" + struct.pack("<I", gap_ino)) if gap_block is not None else b""))
+            if overrun:
+                # a record whose metadata length runs past the bytes the node holds
+                o_rec = rec(0x91, b"overrun.cfg", b"n" + struct.pack("<H", 0o644) + inline)
+                rb += o_rec[:1] + bytes([250]) + o_rec[2:]
             put(7, b2 + 2, struct.pack("<IIHHIBB", N, 10, len(ra), 0, 0, 0, 0) + ra)      # node A -> B
             put(10, b12, struct.pack("<IIHHIBB", 7, N, len(rb), 0, 0, 0, 0) + rb)         # node B <- A
             table = [N] * 512
@@ -63789,43 +63842,106 @@ def self_test():
               f"placed before block(s) {bskips} (want one, between blocks 3 and 12), "
               f"{sum(bgot.get(k) == v for k, v in bb_want.items())} of {len(bb_want)} files byte for byte")
 
-        # A file whose data sits in the stretch with no evidence (EFS2 blocks 3
-        # to 11, between blocks 2 and 12) is placed by the mid-gap guess, not by
-        # the data, so it must extract SHORT with the reason, never with bytes
-        # that may be its neighbour's; the other files still read byte for
-        # byte. The control: with the uncertain blocks cleared, at least one of
-        # those placements reads bytes that are not the file's.
-        gap_short, gap_wrong, gap_others = [], [], True
-        for gb in range(3, 12):
-            g_data, g_want = _efs2_badblock_image(gap_block=gb)
-            g_raw = _efs2_badblock_raw(g_data)
-            gfh = io.BytesIO(g_raw)
-            if identify_fs(gfh, 0, len(g_raw))[0] != "efs2":
-                gap_others = False
-                continue
-            gw = walker_for("efs2", gfh, 0, len(g_raw))
-            ggot, gnode = {}, None
-            for pth, node, sz, _mt in collect(gw, gw.root):
-                ggot[pth] = b"".join(gw.read_file(node, sz))
-                if pth == "gap.bin":
-                    gnode, gsz = node, sz
-            gap_others &= all(ggot.get(k) == v for k, v in g_want.items() if k != "gap.bin")
-            gwhy = gw.map_shortfall(gnode) if gnode is not None else None
-            if gnode is not None and ggot["gap.bin"] == b"" and gwhy and "skipped bad block" in gwhy:
-                gap_short.append(gb)
-            if gnode is not None:
+        # A file whose data, inode page or pointer cluster sits in the stretch
+        # with no evidence (EFS2 blocks 3 to 11, between blocks 2 and 12) is
+        # placed by the mid-gap guess, not by the data. Whatever the placement,
+        # gap.bin must come back byte for byte or SHORT with the reason, never
+        # with bytes that are not its own, and the other files byte for byte.
+        # Block 6 is the bad block the reader dropped, so what is put there is
+        # not in the dump; and in an image of four files, one whose inode or
+        # pointers cannot be read drops the block check below the 90% that
+        # identification needs. Not identified is therefore allowed; wrong
+        # bytes are not. Data clusters are never evidence, so all 9 data
+        # placements must be SHORT, and at least one pointer placement must
+        # be SHORT with its own reason. An inode page named by a directory is
+        # evidence when it fits only one place; the inode path is then also
+        # driven by marking its block uncertain. The control: with the
+        # uncertain blocks cleared, at least one data placement reads bytes that
+        # are not the file's.
+        gap_res = {"data": [], "inode": [], "pointer": []}
+        gap_bad, gap_wrong = [], []
+        for kind_g in gap_res:
+            for gb in range(3, 12):
+                g_data, g_want = _efs2_badblock_image(gap_block=gb, gap_kind=kind_g)
+                g_raw = _efs2_badblock_raw(g_data)
+                gfh = io.BytesIO(g_raw)
+                if identify_fs(gfh, 0, len(g_raw))[0] != "efs2":
+                    gap_res[kind_g].append("not identified")
+                    continue
+                gw = walker_for("efs2", gfh, 0, len(g_raw))
+                ggot, gnode, gsz = {}, None, None
+                for pth, node, sz, _mt in collect(gw, gw.root):
+                    ggot[pth] = b"".join(gw.read_file(node, sz))
+                    if pth == "gap.bin":
+                        gnode, gsz = node, sz
+                if any(ggot.get(k) != v for k, v in g_want.items() if k != "gap.bin") or gnode is None:
+                    gap_bad.append((kind_g, gb, "other files"))
+                    continue
+                got_g, why_g = ggot["gap.bin"], gw.map_shortfall(gnode)
+                if got_g == g_want["gap.bin"]:
+                    gap_res[kind_g].append("whole")
+                elif got_g == b"" and why_g:
+                    gap_res[kind_g].append(why_g)
+                else:
+                    gap_bad.append((kind_g, gb, f"{len(got_g)} bytes that are not the file's"))
                 held = gw.vol.uncertain
-                gw.vol.uncertain = set()
-                if b"".join(gw.read_file(gnode, gsz)) != g_want["gap.bin"]:
-                    gap_wrong.append(gb)
+                if kind_g == "inode":
+                    gw.vol.uncertain = set(held) | {gw.vol.pt(gnode >> 4) // 64}
+                    forced = b"".join(gw.read_file(gnode, gsz))
+                    if forced != b"" or "inode" not in (gw.map_shortfall(gnode) or ""):
+                        gap_bad.append((kind_g, gb, "inode in an uncertain block was read"))
+                if kind_g == "data":
+                    gw.vol.uncertain = set()
+                    if b"".join(gw.read_file(gnode, gsz)) != g_want["gap.bin"]:
+                        gap_wrong.append(gb)
                 gw.vol.uncertain = held
-        gcond = gap_short == list(range(3, 12)) and gap_others and gap_wrong
+        g_data_short = sum(1 for r in gap_res["data"] if r != "whole" and "skipped bad block" in r)
+        g_ptr_short = sum(1 for r in gap_res["pointer"] if r != "whole" and "pointer cluster" in r)
+        g_inode_read = sum(1 for r in gap_res["inode"] if r != "not identified")
+        gcond = not gap_bad and g_data_short == 9 and g_ptr_short >= 1 and g_inode_read >= 1 and gap_wrong
         if not gcond:
             ok = False
-        print(f"  [{'PASS' if gcond else 'FAIL'}] an EFS2 file whose data sits between a skipped bad block "
-              f"and the nearest evidence extracts SHORT with the reason: {len(gap_short)} of 9 placements "
-              f"(blocks 3 to 11), other files byte for byte ({'yes' if gap_others else 'NO'}); control: "
-              f"without the fix, {len(gap_wrong)} placement(s) read bytes that are not the file's (want 1 or more)")
+        print(f"  [{'PASS' if gcond else 'FAIL'}] an EFS2 file whose data, inode or pointer cluster sits between "
+              f"a skipped bad block and the nearest evidence is never read from a guessed block: data SHORT "
+              f"with the reason in {g_data_short} of 9 placements (want 9), pointer in {g_ptr_short} of 9 "
+              f"(want 1 or more), inode read in {g_inode_read} of 9 and refused each time its block is "
+              f"marked uncertain, the rest not identified, "
+              f"problems {gap_bad or 'none'}; control: without the fix, {len(gap_wrong)} data placement(s) "
+              f"read bytes that are not the file's (want 1 or more)")
+
+        # Superblock and directory bounds. A superblock declaring a page count
+        # per block other than the 64 the block map uses, and one whose list of
+        # page-table pages runs past its page, are not mounted; a directory
+        # record whose metadata runs past its node is not read as a shorter file.
+        def _efs2_patch_super(data, field, value):
+            out, at_ = bytearray(data), 0
+            while (at_ := out.find(EFS2_SUPER, at_)) >= 0:
+                s0 = at_ - 8
+                if field == "ppb":
+                    struct.pack_into("<I", out, s0 + 16, value)
+                else:
+                    struct.pack_into("<H", out, s0 + 0xC4, value)
+                at_ += 1
+            return bytes(out)
+        bd_kinds = []
+        for field, value in (("ppb", 32), ("snodes", 1000)):
+            p_raw = _efs2_raw(_efs2_patch_super(efs2_data, field, value), EFS2_LAYOUTS[0][1])
+            bd_kinds.append(identify_fs(io.BytesIO(p_raw), 0, len(p_raw))[0])
+        ov_data, ov_want = _efs2_badblock_image(overrun=True)
+        ov_raw = _efs2_badblock_raw(ov_data)
+        ofh = io.BytesIO(ov_raw)
+        ov_got = {}
+        if identify_fs(ofh, 0, len(ov_raw))[0] == "efs2":
+            ow = walker_for("efs2", ofh, 0, len(ov_raw))
+            for pth, node, sz, _mt in collect(ow, ow.root):
+                ov_got[pth] = b"".join(ow.read_file(node, sz))
+        bdcond = bd_kinds == [None, None] and ov_got == ov_want
+        if not bdcond:
+            ok = False
+        print(f"  [{'PASS' if bdcond else 'FAIL'}] EFS2 bounds: 32 pages per block identified as {bd_kinds[0]}, "
+              f"a table list past its page as {bd_kinds[1]} (want None for both); a record running past its "
+              f"node is not listed ({'yes' if 'docs/overrun.cfg' not in ov_got else 'NO'}) and "
+              f"{sum(ov_got.get(k) == v for k, v in ov_want.items())} of {len(ov_want)} other files read byte for byte")
 
         # The controls. Two bits of one byte of one file's stored bytes are
         # flipped in each family's uncompressed image, and exactly that file must
