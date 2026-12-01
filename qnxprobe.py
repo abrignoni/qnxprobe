@@ -19447,7 +19447,7 @@ class Efs2Volume:
 
     def _records(self):
         nodes, pointed = {}, set()
-        self.nodes_uncertain = 0
+        self.nodes_uncertain = []                    # (cluster, EFS2 block, records) not read
         for c in range(len(self.tlist) * self.npp):
             pg = self.cluster(c)
             if pg is None:
@@ -19455,8 +19455,13 @@ class Efs2Volume:
             prev, nxt, used = struct.unpack_from("<IIH", pg, 0)
             if self.node_page(c) is None:
                 # a directory node in a block placed by the bad-block guess may be
-                # its neighbour's: counted, not read
-                self.nodes_uncertain += 0 < used <= EFS2_PAGE - 18 and pg[20:21] == b"d"
+                # its neighbour's: recorded (unread_nodes), not read
+                if 0 < used <= EFS2_PAGE - 18 and pg[20:21] == b"d":
+                    n, off, data = 0, 0, pg[18:18 + used]
+                    while off + 2 <= len(data) and off + 2 + data[off] + data[off + 1] <= len(data):
+                        off += 2 + data[off] + data[off + 1]
+                        n += 1
+                    self.nodes_uncertain.append((c, self.pt(c) // 64, n))
                 continue
             if 0 < used <= EFS2_PAGE - 18 and pg[20:21] == b"d":
                 n, off, data = 0, 0, pg[18:18 + used]
@@ -19610,7 +19615,8 @@ def identify_efs2(fh, base, size):
            "the evidence puts it or, between blocks of evidence, mid-gap"] if vol.skips else []),
         *([f"uncertain    {len(vol.uncertain)} EFS2 block(s) lie between a skipped bad block and the "
            f"nearest blocks that show where it was; no file's inode, pointers or data and no "
-           f"directory node are read from them ({vol.nodes_uncertain} directory node(s) not read)"]
+           f"directory node are read from them ({len(vol.nodes_uncertain)} directory node(s) not read, "
+           f"each a FAILED row in the export)"]
           if vol.uncertain else []),
         f"superblock   version 0x{vol.version:X}, age 0x{vol.age:X}, "
         f"{len(vol.tried)} cop{'y' if len(vol.tried) == 1 else 'ies'} scored, the most consistent used",
@@ -19727,6 +19733,16 @@ class Efs2Walker:
     def map_shortfall(self, node):
         """why a file read short (see read_file), for the extract table"""
         return self._short.get(node)
+
+    def unread_nodes(self):
+        """One line per directory node left unread because its block was placed by
+        the bad-block guess. The names it holds are not listed, so the export
+        records each node as FAILED."""
+        return [f"EFS2 directory node (cluster {c}, EFS2 block {b}) holding {n} record(s) is "
+                "not read: its block, or the page-table page that maps it, lies between a "
+                "skipped bad block and the nearest blocks that show where it was, so which "
+                "dump block holds it is not known, and the names in it are not listed"
+                for c, b, n in self.vol.nodes_uncertain]
 
     def unread_entries(self):
         """[(path, inode)] of every name the directory records hold whose inode the
@@ -48694,6 +48710,11 @@ def main(path, scan_limit_mib=256, do_list=False, list_depth=2, list_max=400,
                                                "read, so it is not exported, and if it is a "
                                                "folder neither is anything under it", 1)
                                               for p, i, _s, _m in unread)
+                            if isinstance(w, Efs2Walker):
+                                # a directory node not read: the names in it never reach the list
+                                gone = w.unread_nodes()
+                                fa += len(gone)
+                                issues.extend(("", "", "FAILED", detail, 1) for detail in gone)
                             if isinstance(w, F2fsWalker):
                                 w.encrypted_files = sum(r[4] for r in issues if r[2] == "ENCRYPTED")
                             elif isinstance(w, YaffsWalker):
@@ -63758,7 +63779,7 @@ def self_test():
         # EFS2 must be found one block early, the inner skip placed between the
         # blocks of evidence, and every file read back byte for byte.
         def _efs2_badblock_image(gap_block=None, gap_kind="data", overrun=False, stale_next=False,
-                                 lost_dir=False):
+                                 lost_dir=False, gap_node=None):
             r = _rnd.Random(4471)
             P, N, BLK = 2048, 0xFFFFFFFF, 64
             nblocks, efs_start = 48, 8
@@ -63826,6 +63847,10 @@ def self_test():
                 o_rec = rec(0x91, b"overrun.cfg", b"n" + struct.pack("<H", 0o644) + inline)
                 rb += o_rec[:1] + bytes([250]) + o_rec[2:]
             put(7, b2 + 2, struct.pack("<IIHHIBB", N, 10, len(ra), 0, 0, 0, 0) + ra)      # node A -> B
+            if gap_node is not None:
+                # a directory node, linked to nothing, in a block placed by the guess
+                rg = rec(0x90, b"ghost.txt", b"n" + struct.pack("<H", 0o644) + inline)
+                put(12, gap_node * BLK, struct.pack("<IIHHIBB", N, N, len(rg), 0, 0, 0, 0) + rg)
             if stale_next:
                 # a node whose previous link does not name B: B's next link to it is damaged
                 rs = rec(0x90, b"stale.txt", b"n" + struct.pack("<H", 0o644) + inline)
@@ -63984,6 +64009,39 @@ def self_test():
         print(f"  [{'PASS' if excond else 'FAIL'}] EFS2 through main and the export: a name whose inode is not "
               f"mapped is a FAILED row ({len(ex_failed)}, want 1), the other {ex_whole} of 3 files written whole, "
               f"and the walker with no size given lists {ex_nosize} files (want 3)")
+
+        # A directory node in a block placed by the bad-block guess is not read;
+        # through main and the export it must be one FAILED row naming it, its
+        # name must not be listed, and the other files must be written whole.
+        gn_data, gn_want = _efs2_badblock_image(gap_node=5)
+        gn_raw = _efs2_badblock_raw(gn_data)
+        gn_path, gn_zip = os.path.join(d, "efs2_gap_node.nand"), os.path.join(d, "efs2_gap_node.zip")
+        gn_table, gn_held = "", {}
+        try:
+            with open(gn_path, "wb") as gn_fh:
+                gn_fh.write(gn_raw)
+            with zipfile.ZipFile(gn_zip, "w") as zf, contextlib.redirect_stdout(io.StringIO()):
+                main(gn_path, extract=gn_zip, zf=zf, manifest=[])
+            with zipfile.ZipFile(gn_zip) as gn_zr:
+                for i_ in gn_zr.infolist():
+                    if i_.filename.endswith(".exceptions.tsv"):
+                        gn_table = gn_zr.read(i_).decode("utf-8")
+                    elif not i_.filename.endswith("/"):
+                        gn_held[i_.filename.split("/", 1)[-1]] = gn_zr.read(i_)
+        finally:
+            for gn_rm in (gn_path, gn_zip):
+                if os.path.exists(gn_rm):
+                    os.remove(gn_rm)
+        gn_rows = [ln for ln in gn_table.splitlines()[1:]
+                   if "FAILED" in ln.split("\t")[:3] and "directory node (cluster 12, EFS2 block 5)" in ln]
+        gn_whole = sum(gn_held.get(k) == v for k, v in gn_want.items())
+        gncond = len(gn_rows) == 1 and gn_whole == len(gn_want) and not any("ghost" in k for k in gn_held)
+        if not gncond:
+            ok = False
+        print(f"  [{'PASS' if gncond else 'FAIL'}] an EFS2 directory node in a guessed block is a FAILED row in "
+              f"the export ({len(gn_rows)}, want 1), its name is not listed "
+              f"({'yes' if not any('ghost' in k for k in gn_held) else 'NO'}), and {gn_whole} of "
+              f"{len(gn_want)} other files are written whole")
 
         # Superblock and directory bounds. A superblock declaring a page count
         # per block other than the 64 the block map uses, and one whose list of
