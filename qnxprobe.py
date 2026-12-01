@@ -19065,7 +19065,7 @@ def _efs2_partition(view):
                     break
                 name = head[o + 2:o + 16].split(b"\0")[0]
                 start, length = struct.unpack_from("<II", head, o + 16)
-                if name.upper().startswith(b"EFS2") and start < total:
+                if name.upper().startswith(b"EFS2") and start < total and length >= 1:
                     if length == EFS2_NONE or start + length > total:
                         length = total - start
                     return start, length
@@ -19087,6 +19087,8 @@ def _efs2_block_map(d, base, nblocks, maxskip=12):
          back-link names it (prev/next);
       3. inode pages named by those directories: 16 plausible inode slots.
     Returns (list of dump blocks, list of EFS2 blocks where a skip was placed)."""
+    if nblocks < 1:
+        raise ValueError("EFS2 partition has no blocks")
     P, FF = EFS2_PAGE, EFS2_NONE
     S = maxskip + 1
     limit = nblocks * 64
@@ -19428,8 +19430,8 @@ class Efs2Volume:
         """(files whose data + pointer clusters equal the inode's block count, files checked)"""
         ok = n = 0
         for _p, _nm, md in self.records:
-            if md[:1] != b"i" or (limit and n >= limit):
-                continue
+            if md[:1] != b"i" or len(md) < 5 or (limit and n >= limit):
+                continue                                 # a record too short to name an inode is skipped
             nd = self.inode(struct.unpack_from("<I", md, 1)[0])
             if nd is None or nd["mode"] & S_IFMT == S_IFDIR:
                 continue
@@ -19437,6 +19439,33 @@ class Efs2Volume:
             cl, meta = self.file_clusters(nd)
             ok += len(cl) + meta == nd["blocks"]
         return ok, n
+
+    def missing_clusters(self, nd):
+        """(clusters the file's size needs, index of the first that does not resolve to
+        a page, or None when all do)"""
+        need = -(-nd["size"] // EFS2_PAGE)
+        cl, _meta = self.file_clusters(nd)
+        for k in range(need):
+            if k >= len(cl) or self.cluster(cl[k]) is None:
+                return need, k
+        return need, None
+
+    def unresolved_files(self):
+        """(files with a data cluster that does not resolve, files counted): every
+        inode file the directory names, read through the page table, not sampled"""
+        bad = n = 0
+        seen = set()
+        for _p, _nm, md in self.records:
+            if md[:1] != b"i" or len(md) < 5:
+                continue
+            ino = struct.unpack_from("<I", md, 1)[0]
+            nd = self.inode(ino)
+            if ino in seen or nd is None or nd["mode"] & S_IFMT == S_IFDIR:
+                continue
+            seen.add(ino)
+            n += 1
+            bad += self.missing_clusters(nd)[1] is not None
+        return bad, n
 
 
 _EFS2_CACHE = {}
@@ -19509,6 +19538,8 @@ def identify_efs2(fh, base, size):
         f"{len(vol.tried)} cop{'y' if len(vol.tried) == 1 else 'ies'} scored, the most consistent used",
         f"directory    {len(vol.records)} records in {vol.nodes_walked} nodes; root inode 0x{vol.root:X}",
         f"block check  {ok} of {n} sampled files: data + pointer clusters = inode block count",
+        "unresolved   {} of {} files have a data cluster the page table does not map to a page; "
+        "they extract SHORT, cut at that cluster".format(*vol.unresolved_files()),
     ]
 
 
@@ -19516,17 +19547,19 @@ class Efs2Walker:
     """The files of an EFS2 partition. A node is an inode number, or for a
     small file held inline in its directory record, -(index + 1)."""
 
+    read_file_never_pads = True
+
     def __init__(self, fh, base, size):
         vol = efs2_open(fh, base, size)
         if vol is None:
             raise ValueError("not an EFS2 NAND dump")
         self.vol, self.root = vol, vol.root
-        self._children, self._inline, self._dirs = {}, {}, set()
+        self._children, self._inline, self._dirs, self._short = {}, {}, set(), {}
         for parent, nm, md in vol.records:
             if nm in (b"", b"\0"):
                 continue
             name = nm.decode("utf-8", "replace")
-            if md[:1] == b"i":
+            if md[:1] == b"i" and len(md) >= 5:
                 node = struct.unpack_from("<I", md, 1)[0]
                 nd = vol.inode(node)
                 if nd and nd["mode"] & S_IFMT == S_IFDIR:
@@ -19574,12 +19607,24 @@ class Efs2Walker:
             return
         want = min(size, nd["size"]) if size is not None else nd["size"]
         cl, _meta = self.vol.file_clusters(nd)
-        for c in cl:
+        for k, c in enumerate(cl):
             if want <= 0:
                 break
-            pg = self.vol.cluster(c) or b"\0" * EFS2_PAGE
+            pg = self.vol.cluster(c)
+            if pg is None:
+                # never padded: the file stops here and is recorded SHORT, with why
+                self._short[node] = (f"cluster {k} of the file (EFS2 cluster {c}) is not mapped "
+                                     "to a page by the page table; the file is cut there")
+                return
             yield pg[:want]
             want -= len(pg[:want])
+        if want > 0:
+            self._short[node] = (f"the inode lists {len(cl)} data cluster(s), fewer than its "
+                                 f"size of {nd['size']:,} bytes needs; the file is cut there")
+
+    def map_shortfall(self, node):
+        """why a file read short (see read_file), for the extract table"""
+        return self._short.get(node)
 
 
 
@@ -63444,13 +63489,13 @@ def self_test():
         # read with its own layout, and give every file back byte for byte with
         # its times. A control with the info block removed must not be taken.
         import random as _rnd
-        def _efs2_image(drop_info=False):
+        def _efs2_image(drop_info=False, unmap=None, short_rec=False, zero_len=False):
             r = _rnd.Random(2032)
             P, N, BLK = 2048, 0xFFFFFFFF, 64
             nblocks, efs_start = 40, 8
             data = bytearray(b"\xff" * (nblocks * BLK * P))
             pt = EFS2_PT_MAGIC + struct.pack("<II", 3, 2)
-            for nm, st, ln in ((b"0:FW", 0, 8), (b"EFS2", efs_start, N)):
+            for nm, st, ln in ((b"0:FW", 0, 8), (b"EFS2", efs_start, 0 if zero_len else N)):
                 pt += b"\x01\x00" + nm.ljust(14, b"\0") + struct.pack("<II", st, ln) + b"\xff\x01\x00\x00"
             data[BLK * P:BLK * P + len(pt)] = pt                     # table in block 1
             base = efs_start * BLK * P
@@ -63488,9 +63533,13 @@ def self_test():
                     + rec(0x91, b"big.bin", b"i" + struct.pack("<I", 0x92))
                     + rec(0x90, b"small.txt", b"i" + struct.pack("<I", 0x93))
                     + rec(0x91, b"inline.cfg", b"n" + struct.pack("<H", 0o644) + inline))
+            if short_rec:
+                recs += rec(0x90, b"stub", b"i" + bytes([0x92, 0]))  # 'i' and 2 bytes: too short
             put(7, struct.pack("<IIHHIBB", N, N, len(recs), 0, 0, 0, 0) + recs)
             table = [N] * 512
             for c, pg in cmap.items(): table[c] = pg
+            if unmap is not None:
+                table[unmap] = N                                     # a cluster the table no longer maps
             tpg = pages.pop()
             data[base + tpg * P:base + tpg * P + P] = struct.pack("<512I", *table)
             sb = (struct.pack("<IHH", 0x53000000, 0x2D, 5) + EFS2_SUPER + struct.pack("<III", BLK, P, nblocks - efs_start)
@@ -63539,6 +63588,54 @@ def self_test():
             ok = False
         print(f"  [{'PASS' if ckind != 'efs2' else 'FAIL'}] an EFS2 image without its info block is not "
               f"taken for EFS2 (identified as {ckind})")
+
+        # A data cluster the page table does not map is never handed back as zeros:
+        # docs/big.bin's sixth cluster (EFS2 cluster 105) is unmapped, and the file
+        # must stop at the end of its fifth, with the reason kept for the extract
+        # table, and the identify lines must count it as one unresolved file. A
+        # directory record too short to name an inode must be skipped, not cost the
+        # image its EFS2 reading, and an EFS2 partition entry of length 0 refused.
+        um_data, um_want = _efs2_image(unmap=105)
+        um_raw = _efs2_raw(um_data, EFS2_LAYOUTS[0][1])
+        ufh = io.BytesIO(um_raw)
+        ukind, ulines = identify_fs(ufh, 0, len(um_raw))
+        uread, uwhy, ucount = b"", None, ""
+        if ukind == "efs2":
+            uw = walker_for("efs2", ufh, 0, len(um_raw))
+            unodes = {p: (n, s) for p, n, s, _m in collect(uw, uw.root)}
+            un, us = unodes["docs/big.bin"]
+            uread = b"".join(uw.read_file(un, us))
+            uwhy = uw.map_shortfall(un)
+            ucount = next((ln for ln in ulines if ln.lstrip().startswith("unresolved")), "")
+        ucond = (uread == um_want["docs/big.bin"][:5 * 2048] and bool(uwhy) and "cluster 5 " in uwhy
+                 and "unresolved   1 of 2 files" in ucount)
+        if not ucond:
+            ok = False
+        print(f"  [{'PASS' if ucond else 'FAIL'}] an EFS2 data cluster the page table does not map is not "
+              f"padded with zeros: the file stops at {len(uread):,} of "
+              f"{len(um_want['docs/big.bin']):,} bytes (want {5 * 2048:,}), reason kept "
+              f"({'yes' if uwhy else 'NO'}), counted as 1 unresolved file ({'yes' if '1 of 2' in ucount else 'NO'})")
+        sr_data, sr_want = _efs2_image(short_rec=True)
+        sr_raw = _efs2_raw(sr_data, EFS2_LAYOUTS[0][1])
+        sfh = io.BytesIO(sr_raw)
+        skind = identify_fs(sfh, 0, len(sr_raw))[0]
+        sgot = {}
+        if skind == "efs2":
+            sw = walker_for("efs2", sfh, 0, len(sr_raw))
+            sgot = {p: b"".join(sw.read_file(n, s)) for p, n, s, _m in collect(sw, sw.root)}
+        scond = skind == "efs2" and sgot == sr_want
+        if not scond:
+            ok = False
+        print(f"  [{'PASS' if scond else 'FAIL'}] an EFS2 directory record too short to name an inode is "
+              f"skipped: the image is still identified as {skind} and "
+              f"{sum(sgot.get(k) == v for k, v in sr_want.items())} of {len(sr_want)} files read byte for byte")
+        zl_data, _zw = _efs2_image(zero_len=True)
+        zl_raw = _efs2_raw(zl_data, EFS2_LAYOUTS[0][1])
+        zkind = identify_fs(io.BytesIO(zl_raw), 0, len(zl_raw))[0]
+        if zkind == "efs2":
+            ok = False
+        print(f"  [{'PASS' if zkind != 'efs2' else 'FAIL'}] an EFS2 partition entry of length 0 is not "
+              f"read as EFS2 (identified as {zkind})")
 
         # Bad blocks skipped by the reader (a programmer's NAND_Skip mode): every
         # block after a skipped one sits one block earlier in the dump. An image
