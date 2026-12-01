@@ -18957,10 +18957,12 @@ def nand_words(geo):
 # published it; this reader was written from the structures observed in a
 # chip-off dump of an LG feature phone (EFS2 version 0x2D, LG B470-family
 # firmware), examined in 2026, and is checked by the self-test against a
-# synthetic image built from those same rules. No code or constant was taken
-# from the leaked-source-derived efs2_extractor; where a field name below
-# matches one used elsewhere it is because it names what the bytes were
-# observed to hold.
+# synthetic image built from those same rules. The community efs2_extractor
+# (derived from leaked source) was read as a cross-check of the layout once it
+# had been worked out from the dump; no code or constant was taken from it, and
+# where it differs the dump was followed (file data starts at byte 0 of its
+# cluster, not 18). Where a field name below matches one used elsewhere it is
+# because it names what the bytes were observed to hold.
 #
 # NAND   2048-byte pages + 64 spare bytes. The Qualcomm NAND controller writes
 #        each page as four 528-byte codewords; in each, data is bytes 0-463
@@ -18971,6 +18973,10 @@ def nand_words(geo):
 #        count, then 28-byte entries: flash, pad, 14-byte name, first block,
 #        block count (0xFFFFFFFF = rest of chip), attributes) names EFS2. EFS2
 #        page numbers count from the partition's first page (64 pages/block).
+#        Linux describes the same table publicly in
+#        drivers/mtd/parsers/qcomsmempart.c: the same two magics and 28-byte
+#        entries, with the name as one 16-byte field; this reader matches the
+#        partition's name from byte 2 of that field.
 # Super  "EFSSuper" at byte 8 of a page; u16 version at 4, u16 age at 6 (the
 #        newest copy has the highest age, modulo 2^16); u32 pages/block, page
 #        size, block count at 16; at 0xC0 u16 nodes/page, depth, super_nodes,
