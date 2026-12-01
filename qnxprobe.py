@@ -19298,35 +19298,6 @@ class Efs2Volume:
         self._records()
         self.sb, self.age = best[1], best[2]
 
-    @staticmethod
-    def _base_shift(wide, span, length):
-        """blocks to skip at the front of wide (which starts span blocks before
-        the partition table's start) so EFS2 page numbers line up; span when
-        nothing fits better than the table's own start"""
-        P = EFS2_PAGE
-        sbs = [(o, struct.unpack_from("<H", wide, o + 6)[0]) for o in range(0, len(wide) - P + 1, P)
-               if wide[o + 8:o + 16] == EFS2_SUPER]
-        if not sbs:
-            return span
-        s = max(sbs, key=lambda x: sum(1 for y in sbs if (x[1] - y[1]) % 65536 < 32768))[0]
-        _npp, _depth, snodes, nreg = struct.unpack_from("<HHHH", wide, s + 0xC0)
-        if not (0 < snodes <= 1024 and nreg <= 64):
-            return span
-        lst = [x for x in struct.unpack_from("<%dI" % snodes, wide, s + 0xC8 + 4 * nreg + 8)
-               if x != EFS2_NONE][:40]
-        limit = length * 64
-        def share(k):
-            good = tot = 0
-            for t in lst:
-                o = (k * 64 + t) * P
-                tot += 512
-                if o + P <= len(wide):
-                    good += sum(1 for x in struct.unpack_from("<512I", wide, o) if x == EFS2_NONE or x < limit)
-            return good / tot if tot else 0.0
-        at_table = share(span)
-        k = max(range(0, span + 3), key=share)
-        return k if share(k) > at_table + 0.01 else span
-
     def page(self, p):
         o = p * EFS2_PAGE
         return self.data[o:o + EFS2_PAGE] if o + EFS2_PAGE <= len(self.data) else None
@@ -19603,7 +19574,8 @@ def identify_efs2(fh, base, size):
          f"{vol.table_start}: {vol.table_start - vol.start} block(s) earlier, as when a reader "
          "skips bad blocks (the page table lines up only there)"),
         *([f"bad blocks   skipped by the reader inside EFS2 before EFS2 block(s) "
-           f"{', '.join(map(str, vol.skips))}; the blocks after each are placed back"] if vol.skips else []),
+           f"{', '.join(map(str, vol.skips))}; the blocks after each are placed back, each skip where "
+           "the evidence puts it or, between blocks of evidence, mid-gap"] if vol.skips else []),
         *([f"uncertain    {len(vol.uncertain)} EFS2 block(s) lie between a skipped bad block and the "
            f"nearest blocks that show where it was; no file's inode, pointers or data and no "
            f"directory node are read from them ({vol.nodes_uncertain} directory node(s) not read)"]
@@ -19624,7 +19596,9 @@ class Efs2Walker:
 
     read_file_never_pads = True
 
-    def __init__(self, fh, base, size):
+    def __init__(self, fh, base, size=None):
+        if size is None:                             # a caller with no partition table
+            size = image_size(fh) - base
         vol = efs2_open(fh, base, size)
         if vol is None:
             raise ValueError("not an EFS2 NAND dump")
@@ -19718,6 +19692,27 @@ class Efs2Walker:
     def map_shortfall(self, node):
         """why a file read short (see read_file), for the extract table"""
         return self._short.get(node)
+
+    def unread_entries(self):
+        """[(path, inode)] of every name the directory records hold whose inode the
+        page table does not map. collect() passes over these, so the export
+        records them from here."""
+        name_of, parent_of = {}, {}
+        for par, lst in self._children.items():
+            for nm, n in lst:
+                name_of.setdefault(n, nm)
+                parent_of.setdefault(n, par)
+        out = []
+        for par, lst in self._children.items():
+            for nm, n in lst:
+                if n < 0 or self.vol.inode(n) is not None:
+                    continue
+                parts, at, hops = [nm], par, 0
+                while at != self.root and at in name_of and hops < 4096:
+                    parts.append(name_of[at])
+                    at, hops = parent_of[at], hops + 1
+                out.append(("/".join(reversed(parts)), n))
+        return out
 
 
 
@@ -48648,7 +48643,7 @@ def main(path, scan_limit_mib=256, do_list=False, list_depth=2, list_max=400,
                                                                  written_names, issues=issues,
                                                                  readings=fat_times)
                             # YAFFS and JFFS2 list their own unread names below
-                            if isinstance(w, (F2fsWalker, UbiWalker, UbifsWalker)):
+                            if isinstance(w, (F2fsWalker, UbiWalker, UbifsWalker, Efs2Walker)):
                                 if isinstance(w, F2fsWalker):
                                     w.check_reached()
                                 # a name whose inode cannot be read never reaches the list above
@@ -63775,6 +63770,8 @@ def self_test():
                 if gap_kind == "data":
                     ino[512:640] = inode(0x81A4, len(gap), 1, [140])
                     put(140, g, gap)
+                elif gap_kind == "lost":
+                    gap_ino = 150 << 4                       # cluster 150 is not in the page table
                 elif gap_kind == "inode":
                     put(140, b2 + 26, gap)
                     put(141, g, inode(0x81A4, len(gap), 1, [140]))
@@ -63908,6 +63905,45 @@ def self_test():
               f"marked uncertain, the rest not identified, "
               f"problems {gap_bad or 'none'}; control: without the fix, {len(gap_wrong)} data placement(s) "
               f"read bytes that are not the file's (want 1 or more)")
+
+        # Through main and the export, with no size given to the walker (as
+        # MLEAPP and GLEAPP call it): a name whose inode the page table does not
+        # map is never listed by collect(), so it must reach the exceptions table
+        # as FAILED, while the other files are written whole.
+        ex_data, ex_want = _efs2_badblock_image(gap_block=0, gap_kind="lost")
+        ex_raw = _efs2_badblock_raw(ex_data)
+        ex_nosize = None
+        try:
+            ex_nosize = len(collect(walker_for("efs2", io.BytesIO(ex_raw), 0, None),
+                                    walker_for("efs2", io.BytesIO(ex_raw), 0, None).root))
+        except (ValueError, OSError) as exc:
+            ex_nosize = f"raised {exc}"
+        ex_path, ex_zip = os.path.join(d, "efs2_lost_inode.nand"), os.path.join(d, "efs2_lost_inode.zip")
+        ex_man, ex_table, ex_held = [], "", {}
+        try:
+            with open(ex_path, "wb") as ex_fh:
+                ex_fh.write(ex_raw)
+            with zipfile.ZipFile(ex_zip, "w") as zf, contextlib.redirect_stdout(io.StringIO()):
+                main(ex_path, extract=ex_zip, zf=zf, manifest=ex_man)
+            with zipfile.ZipFile(ex_zip) as ex_zr:
+                for i_ in ex_zr.infolist():
+                    if i_.filename.endswith(".exceptions.tsv"):
+                        ex_table = ex_zr.read(i_).decode("utf-8")
+                    elif not i_.filename.endswith("/"):
+                        ex_held[i_.filename.split("/", 1)[-1]] = ex_zr.read(i_)
+        finally:
+            for ex_rm in (ex_path, ex_zip):
+                if os.path.exists(ex_rm):
+                    os.remove(ex_rm)
+        ex_failed = [ln for ln in ex_table.splitlines()[1:]
+                     if "FAILED" in ln.split("\t")[:3] and "gap.bin" in ln]
+        ex_whole = sum(ex_held.get(k) == v for k, v in ex_want.items() if k != "gap.bin")
+        excond = len(ex_failed) == 1 and ex_whole == 3 and "gap.bin" not in ex_held and ex_nosize == 3
+        if not excond:
+            ok = False
+        print(f"  [{'PASS' if excond else 'FAIL'}] EFS2 through main and the export: a name whose inode is not "
+              f"mapped is a FAILED row ({len(ex_failed)}, want 1), the other {ex_whole} of 3 files written whole, "
+              f"and the walker with no size given lists {ex_nosize} files (want 3)")
 
         # Superblock and directory bounds. A superblock declaring a page count
         # per block other than the 64 the block map uses, and one whose list of
