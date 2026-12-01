@@ -18879,12 +18879,21 @@ class NandDataView:
     data the dump holds `spare` bytes of spare (OOB) area, which a chip-off
     reader captures and a filesystem never sees. UBI and JFFS2 lay their
     structures across pages, so they are read through this view; YAFFS reads
-    the spare itself and needs no view."""
+    the spare itself and needs no view.
 
-    def __init__(self, fh, base, size, page, spare):
+    With `cw` set, the spare is not kept after the page but split after each
+    `cw`-byte codeword: a page of 2048 with 64 spare and cw 512 is stored as
+    four runs of 512 data bytes each followed by 16 spare bytes. Qualcomm NAND
+    controllers write pages this way (the ECC for each codeword follows it), so
+    a raw dump from a Qualcomm phone holds its data in that layout."""
+
+    def __init__(self, fh, base, size, page, spare, cw=0):
         self.fh, self.base, self.page, self.spare = fh, base, page, spare
+        self.cw = cw
+        self.cw_spare = spare // (page // cw) if cw else 0
         self.size = (size // (page + spare)) * page
         self.name = getattr(fh, "name", "")
+        self.geometry = (page, spare, cw) if cw else (page, spare)
         self._pos = 0
 
     def seek(self, offset, whence=0):
@@ -18902,8 +18911,15 @@ class NandDataView:
         pos, end = self._pos, min(self._pos + n, self.size)
         while pos < end:
             pg, off = divmod(pos, self.page)
-            take = min(self.page - off, end - pos)
-            chunk = read_at(self.fh, self.base + pg * (self.page + self.spare) + off, take)
+            at = self.base + pg * (self.page + self.spare)
+            if self.cw:
+                c, off_in = divmod(off, self.cw)
+                take = min(self.cw - off_in, end - pos)
+                at += c * (self.cw + self.cw_spare) + off_in
+            else:
+                take = min(self.page - off, end - pos)
+                at += off
+            chunk = read_at(self.fh, at, take)
             out += chunk
             if len(chunk) < take:
                 break
@@ -18914,10 +18930,657 @@ class NandDataView:
 
 def nand_views(fh, base, size):
     """(page, spare, view) for each common NAND geometry whose whole pages fill
-    the region exactly, the same geometries the YAFFS layout search tries."""
+    the region exactly, the same geometries the YAFFS layout search tries.
+    Each geometry is tried twice: spare after the page, then spare split after
+    every 512-byte codeword (the Qualcomm controller layout)."""
     for page, spare in YAFFS_GEOMETRIES:
         if size and size % (page + spare) == 0:
             yield page, spare, NandDataView(fh, base, size, page, spare)
+            k = page // 512
+            if k > 1 and page % 512 == 0 and spare % k == 0:
+                yield page, spare, NandDataView(fh, base, size, page, spare, cw=512)
+
+
+def nand_words(geo):
+    """The report's words for a NAND geometry found by nand_views."""
+    if len(geo) > 2:
+        return (f"a raw dump: {geo[0]}-byte pages, each {geo[2]}-byte codeword followed by "
+                f"{geo[1] // (geo[0] // geo[2])} spare bytes ({geo[1]} per page), "
+                "read with the spare stripped")
+    return (f"a raw dump: {geo[0]}-byte pages each followed by {geo[1]} spare bytes, "
+            "read with the spare stripped")
+
+# ---------------------------------------------------------------------------
+# Qualcomm EFS2 (as used by LG feature phones of the LG440G family)
+#
+# EFS2 is the flash filesystem of Qualcomm's AMSS firmware. Qualcomm has not
+# published it; this reader was written from the structures observed in a
+# chip-off dump of an LG feature phone (EFS2 version 0x2D, LG B470-family
+# firmware), examined in 2026, and is checked by the self-test against a
+# synthetic image built from those same rules. No code or constant was taken
+# from the leaked-source-derived efs2_extractor; where a field name below
+# matches one used elsewhere it is because it names what the bytes were
+# observed to hold.
+#
+# NAND   2048-byte pages + 64 spare bytes. The Qualcomm NAND controller writes
+#        each page as four 528-byte codewords; in each, data is bytes 0-463
+#        and 466-513 (2 spare bytes at 464, ECC at 514-523, 4 spare at 524).
+#        Two other layouts are also tried (16 spare bytes after each 512, and
+#        64 after the page); the one whose files pass the block check wins.
+# Parts  a Qualcomm partition table (magic aa73ee55 dbbd5ee3, version,
+#        count, then 28-byte entries: flash, pad, 14-byte name, first block,
+#        block count (0xFFFFFFFF = rest of chip), attributes) names EFS2. EFS2
+#        page numbers count from the partition's first page (64 pages/block).
+# Super  "EFSSuper" at byte 8 of a page; u16 version at 4, u16 age at 6 (the
+#        newest copy has the highest age, modulo 2^16); u32 pages/block, page
+#        size, block count at 16; at 0xC0 u16 nodes/page, depth, super_nodes,
+#        region count, then the regions (u32 each), two u32, then super_nodes
+#        u32 page numbers: the pages of the page table.
+# Table  logical cluster c -> page: table page [c // nodes/page], u32 [c % n].
+# Info   magic a0 3e b9 a7 at the start of a cluster (cluster 8 on the phone
+#        examined); the root directory's inode number at +20.
+# Inode  inode n is the (n & 15)-th 128-byte slot of cluster n >> 4: u16 mode,
+#        u16 nlink, u32 attr, u32 size, u16 uid, u16 gid, u32 generation,
+#        u32 blocks, u32 mtime, ctime, atime (Unix seconds), 7 u32 reserved,
+#        13 direct clusters, then single, double and triple indirect clusters.
+#        blocks = data clusters + pointer clusters, which the reader checks.
+# Dirs   directory records sit in a linked list of nodes: u32 prev, u32 next,
+#        u16 used, u16, u32, u8, u8, then records [u8 name length][u8 meta
+#        length]['d' u32 parent inode, name][meta]. Meta 'i' + u32 inode is an
+#        entry with an inode; 'n' + u16 mode + data is a small file held inline.
+#        Names "" and "\0" are "." and "..".
+
+EFS2_PAGE = 2048
+EFS2_RAW_PAGE = 2112
+EFS2_PT_MAGIC = b"\xaa\x73\xee\x55\xdb\xbd\x5e\xe3"
+EFS2_SUPER = b"EFSSuper"
+EFS2_INFO_MAGIC = b"\xa0\x3e\xb9\xa7"
+EFS2_NONE = 0xFFFFFFFF
+EFS2_LAYOUTS = (
+    ("qualcomm 464+2+48", tuple(r for c in range(4) for r in ((c * 528, 464), (c * 528 + 466, 48)))),
+    ("512 data + 16 spare per codeword", tuple((c * 528, 512) for c in range(4))),
+    ("2048 data + 64 spare after the page", ((0, 2048),)),
+)
+
+
+class NandRunsView:
+    """A raw NAND dump of 2112-byte pages read as its page data alone, where
+    the data of each page is the given runs (offset, length) of the raw page,
+    in order. Covers controllers that interleave spare bytes inside the page."""
+
+    def __init__(self, fh, base, size, runs, name=""):
+        self.fh, self.base, self.runs, self.layout = fh, base, runs, name
+        self.size = (size // EFS2_RAW_PAGE) * EFS2_PAGE
+        self.name = getattr(fh, "name", "")
+        self._pos = 0
+
+    def seek(self, offset, whence=0):
+        self._pos = offset if whence == 0 else (self._pos + offset if whence == 1 else self.size + offset)
+        return self._pos
+
+    def tell(self):
+        return self._pos
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            n = max(self.size - self._pos, 0)
+        out = bytearray()
+        pos, end = self._pos, min(self._pos + n, self.size)
+        while pos < end:
+            pg, off = divmod(pos, EFS2_PAGE)
+            raw = read_at(self.fh, self.base + pg * EFS2_RAW_PAGE, EFS2_RAW_PAGE)
+            page = b"".join(raw[s:s + ln] for s, ln in self.runs)
+            take = min(EFS2_PAGE - off, end - pos)
+            out += page[off:off + take]
+            if len(page) < EFS2_PAGE:
+                break
+            pos += take
+        self._pos = pos
+        return bytes(out)
+
+    def read_pages(self, first, count):
+        """count pages from page first, as one bytes object (fast path)"""
+        raw = read_at(self.fh, self.base + first * EFS2_RAW_PAGE, count * EFS2_RAW_PAGE)
+        mv = memoryview(raw)
+        out = bytearray()
+        for p in range(len(raw) // EFS2_RAW_PAGE):
+            b = p * EFS2_RAW_PAGE
+            for s, ln in self.runs:
+                out += mv[b + s:b + s + ln]
+        return bytes(out)
+
+
+def _efs2_partition(view):
+    """(first block, block count) of the EFS2 partition from the Qualcomm
+    partition table in the first 8 MiB of the data, or None"""
+    head = view.read_pages(0, min(4096, view.size // EFS2_PAGE))
+    total = view.size // (64 * EFS2_PAGE)
+    i = head.find(EFS2_PT_MAGIC)
+    while i >= 0:
+        cnt = struct.unpack_from("<I", head, i + 12)[0] if i + 16 <= len(head) else 0
+        if 1 <= cnt <= 64:
+            for k in range(cnt):
+                o = i + 16 + 28 * k
+                if o + 28 > len(head):
+                    break
+                name = head[o + 2:o + 16].split(b"\0")[0]
+                start, length = struct.unpack_from("<II", head, o + 16)
+                if name.upper().startswith(b"EFS2") and start < total:
+                    if length == EFS2_NONE or start + length > total:
+                        length = total - start
+                    return start, length
+        i = head.find(EFS2_PT_MAGIC, i + 1)
+    return None
+
+
+def _efs2_block_map(d, base, nblocks, maxskip=12):
+    """EFS2 block b -> dump block, allowing bad blocks INSIDE EFS2.
+
+    A reader that skips bad blocks moves every block after a bad one up one
+    position, so EFS2 block b sits at dump block base + b - s(b), where s(b)
+    never decreases. s is chosen by dynamic programming over self-checking
+    evidence (a block holding no such evidence keeps its neighbours' shift):
+      1. page-table pages: each superblock copy names the page holding table
+         page k; versions of the same k agree on most entries, so the shift
+         where a candidate agrees with another version of k is the right one;
+      2. directory nodes: a node read at the right shift links to a node whose
+         back-link names it (prev/next);
+      3. inode pages named by those directories: 16 plausible inode slots.
+    Returns (list of dump blocks, list of EFS2 blocks where a skip was placed)."""
+    P, FF = EFS2_PAGE, EFS2_NONE
+    S = maxskip + 1
+    limit = nblocks * 64
+    nd = len(d) // P
+    def g_of(b, s, r):
+        g = (base + b - s) * 64 + r
+        return g if 0 <= g < nd else None
+    def pg(g): return d[g * P:(g + 1) * P]
+    def table_like(g):
+        v = struct.unpack_from("<512I", d, g * P)
+        live = [x for x in v if x != FF]
+        return v if sum(1 for x in live if x >= limit) <= 8 and len(set(live)) >= 16 else None
+    cost = [[0] * S for _ in range(nblocks)]
+    def vote(b, s, w):
+        if 0 <= b < nblocks:
+            row = cost[b]
+            for x in range(S):
+                if x != s: row[x] += w
+    # 1. table pages, all superblock copies
+    vers, newest = {}, (None, -1)
+    for o in range(max(0, base - maxskip) * 64 * P, min(len(d), (base + nblocks) * 64 * P) - P + 1, P):
+        if d[o + 8:o + 16] != b"EFSSuper": continue
+        npp, _dp, snodes, nreg = struct.unpack_from("<HHHH", d, o + 0xC0)
+        if not (0 < snodes <= 1024 and nreg <= 64): continue
+        lst = struct.unpack_from("<%dI" % snodes, d, o + 0xC8 + 4 * nreg + 8)
+        for k, t in enumerate(lst):
+            if t < limit: vers.setdefault(k, set()).add(t)
+        age = struct.unpack_from("<H", d, o + 6)[0]
+        if newest[0] is None or (age - newest[1]) % 65536 < 32768: newest = (lst, age)
+    cand = {}
+    for k, ts in vers.items():
+        for t in ts:
+            b, r = divmod(t, 64)
+            for s in range(S):
+                g = g_of(b, s, r)
+                v = table_like(g) if g is not None else None
+                if v: cand[(k, t, s)] = v
+    def agree(x, y):
+        n = m = 0
+        for p, q in zip(x, y):
+            if p == FF and q == FF: continue
+            n += 1; m += p == q
+        return m / n if n else 0.0
+    tshift = {}
+    for k, ts in vers.items():
+        for t in ts:
+            mine = [s for s in range(S) if (k, t, s) in cand]
+            if not mine: continue
+            if len(ts) > 1:
+                sc = {s: max((agree(cand[(k, t, s)], cand[(k, t2, s2)]) for t2 in ts if t2 != t
+                              for s2 in range(S) if (k, t2, s2) in cand), default=0.0) for s in mine}
+                bs = max(sc, key=sc.get)
+                if sc[bs] > 0.5:
+                    tshift[t] = bs; vote(t // 64, bs, 3); continue
+            if len(mine) == 1: tshift[t] = mine[0]
+    # newest table -> cluster to EFS2 page (each table page read at its own shift)
+    c2p = {}
+    for k, t in enumerate(newest[0] or ()):
+        if t >= limit: continue
+        s = tshift.get(t)
+        if s is None: continue
+        for i, x in enumerate(cand[(k, t, s)]):
+            if x < limit: c2p[k * 512 + i] = x
+    # 2. directory nodes with confirmed links
+    def dirnode(X):
+        prev, nxt, used = struct.unpack_from("<IIH", X, 0)
+        return (prev, nxt, used) if 0 < used <= P - 18 and X[20:21] == b"d" else None
+    def node_at(c):
+        p = c2p.get(c)
+        if p is None: return []
+        b, r = divmod(p, 64); out = []
+        for s in range(S):
+            g = g_of(b, s, r)
+            if g is not None:
+                dn = dirnode(pg(g))
+                if dn: out.append((s, dn, g))
+        return out
+    inode_cl = set()
+    for c, p in c2p.items():
+        for s, (prev, nxt, used), g in node_at(c):
+            good = any(dn2[0] == c for _s, dn2, _g in node_at(nxt)) or                    any(dn2[1] == c for _s, dn2, _g in node_at(prev))
+            if not good: continue
+            vote(p // 64, s, 2)
+            data, off = pg(g)[18:18 + used], 0
+            while off + 2 <= len(data):
+                fl, ml = data[off], data[off + 1]; off += 2 + fl
+                md = data[off:off + ml]; off += ml
+                if md[:1] == b"i" and len(md) >= 5: inode_cl.add(struct.unpack_from("<I", md, 1)[0] >> 4)
+    # 3. inode pages
+    KINDS = {0x1000, 0x2000, 0x4000, 0x6000, 0x8000, 0xA000, 0xC000}
+    def inode_page(X):
+        n = 0
+        for i in range(16):
+            mode, nlink = struct.unpack_from("<HH", X, i * 128)
+            if mode in (0, 0xFFFF): continue
+            if mode & 0xF000 not in KINDS or nlink > 4096: return False
+            n += 1
+        return n > 0
+    for c in inode_cl:
+        p = c2p.get(c)
+        if p is None: continue
+        b, r = divmod(p, 64)
+        good = [s for s in range(S) if (g := g_of(b, s, r)) is not None and inode_page(pg(g))]
+        if len(good) == 1: vote(b, good[0], 1)
+    # dynamic programming: shift never decreases; each step costs a little
+    INF, pen = float("inf"), 2
+    best = [cost[0][s] for s in range(S)]; back = []
+    for b in range(1, nblocks):
+        run, arg, nb, bk = INF, 0, [0] * S, [0] * S
+        for s in range(S):
+            if best[s] - pen * s < run: run, arg = best[s] - pen * s, s
+            nb[s] = run + pen * s + cost[b][s]; bk[s] = arg
+        best = nb; back.append(bk)
+    s = min(range(S), key=lambda x: best[x]); path = [s]
+    for bk in reversed(back):
+        s = bk[s]; path.append(s)
+    shift = path[::-1]
+    # a step lies somewhere between the last block of evidence before it and
+    # the first after it; with nothing to tell where, put it mid-gap
+    ev = [b for b in range(nblocks) if len(set(cost[b])) > 1]
+    for b in range(1, nblocks):
+        if shift[b] == shift[b - 1]: continue
+        prev = max((e for e in ev if e < b), default=-1)
+        mid = (prev + 1 + b + 1) // 2
+        for x in range(mid, b): shift[x] = shift[b]
+    skips = [b for b in range(1, nblocks) if shift[b] != shift[b - 1]]
+    return [base + b - shift[b] for b in range(nblocks)], skips
+
+
+class Efs2Volume:
+    """One EFS2 partition held in memory: the superblock picked, the page
+    table, the directory records and the inodes. Raises ValueError when the
+    partition does not read as EFS2."""
+
+    def __init__(self, view, start, length):
+        # A reader that skips bad blocks (a programmer's NAND_Skip mode) moves
+        # every later block up one position per skipped block, so the partition
+        # table's first block can be too high for this dump. The partition is
+        # read from up to 32 blocks earlier, and the base at which the newest
+        # superblock's page-table pages hold valid page numbers is used.
+        span = min(32, start)
+        total_pages = view.size // EFS2_PAGE
+        lo = (start - span) * 64
+        wide = view.read_pages(lo, min(total_pages - lo, (length + span) * 64))
+        # bad blocks skipped INSIDE EFS2 move the blocks after them up as well:
+        # each EFS2 block is placed from the block map, so page numbers line up
+        nblk = len(wide) // (64 * EFS2_PAGE)
+        bmap, skips = _efs2_block_map(wide, span, min(length, nblk - span), max(12, span))
+        self.table_start, self.start, self.length = start, start - span + bmap[0], length
+        self.skips = [b for b in skips if b > 0]
+        B = 64 * EFS2_PAGE
+        self.data = b"".join(wide[x * B:(x + 1) * B] if 0 <= x < nblk else bytes([255]) * B for x in bmap)
+        self.layout = getattr(view, "layout", "")
+        d, P = self.data, EFS2_PAGE
+        sbs = []
+        for off in range(0, len(d) - P + 1, P):
+            if d[off + 8:off + 16] == EFS2_SUPER:
+                sbs.append((off, struct.unpack_from("<H", d, off + 6)[0]))
+        if not sbs:
+            raise ValueError("no EFS2 superblock")
+        newest = max(sbs, key=lambda x: sum(1 for y in sbs if (x[1] - y[1]) % 65536 < 32768))
+        # Every copy is mounted and scored, not only the newest: a phone switched
+        # off without a clean shutdown can leave the newest copy pointing at a
+        # page table its data has moved on from, while an older copy matches.
+        # Consistency (share of sampled files whose clusters equal their block
+        # count, in 5% steps) decides first, then records read, then newness.
+        self.tried, best = [], None
+        for s, age in sorted(sbs, key=lambda x: (newest[1] - x[1]) % 65536):
+            why = self._use(s)
+            if why == "ok":
+                try:
+                    self._records()
+                except ValueError as exc:
+                    why = str(exc)
+            if why != "ok":
+                self.tried.append((age, why))
+                continue
+            ok, n = self.block_check(limit=200)
+            ratio = ok / n if n else 0.0
+            self.tried.append((age, f"{len(self.records)} records, block check {ok}/{n}"))
+            score = (round(ratio * 20) / 20, len(self.records), -len(self.tried))
+            if best is None or score > best[0]:
+                best = (score, s, age)
+            if n >= 50 and ok == n and age == newest[1]:
+                break
+        if best is None:
+            raise ValueError("no usable EFS2 superblock")
+        self._use(best[1])
+        self._records()
+        self.sb, self.age = best[1], best[2]
+
+    @staticmethod
+    def _base_shift(wide, span, length):
+        """blocks to skip at the front of wide (which starts span blocks before
+        the partition table's start) so EFS2 page numbers line up; span when
+        nothing fits better than the table's own start"""
+        P = EFS2_PAGE
+        sbs = [(o, struct.unpack_from("<H", wide, o + 6)[0]) for o in range(0, len(wide) - P + 1, P)
+               if wide[o + 8:o + 16] == EFS2_SUPER]
+        if not sbs:
+            return span
+        s = max(sbs, key=lambda x: sum(1 for y in sbs if (x[1] - y[1]) % 65536 < 32768))[0]
+        _npp, _depth, snodes, nreg = struct.unpack_from("<HHHH", wide, s + 0xC0)
+        if not (0 < snodes <= 1024 and nreg <= 64):
+            return span
+        lst = [x for x in struct.unpack_from("<%dI" % snodes, wide, s + 0xC8 + 4 * nreg + 8)
+               if x != EFS2_NONE][:40]
+        limit = length * 64
+        def share(k):
+            good = tot = 0
+            for t in lst:
+                o = (k * 64 + t) * P
+                tot += 512
+                if o + P <= len(wide):
+                    good += sum(1 for x in struct.unpack_from("<512I", wide, o) if x == EFS2_NONE or x < limit)
+            return good / tot if tot else 0.0
+        at_table = share(span)
+        k = max(range(0, span + 3), key=share)
+        return k if share(k) > at_table + 0.01 else span
+
+    def page(self, p):
+        o = p * EFS2_PAGE
+        return self.data[o:o + EFS2_PAGE] if o + EFS2_PAGE <= len(self.data) else None
+
+    def pt(self, c):
+        k = c // self.npp
+        if k >= len(self.tlist) or self.tlist[k] == EFS2_NONE:
+            return EFS2_NONE
+        tp = self.page(self.tlist[k])
+        return struct.unpack_from("<I", tp, 4 * (c % self.npp))[0] if tp else EFS2_NONE
+
+    def cluster(self, c):
+        p = self.pt(c)
+        return None if p == EFS2_NONE else self.page(p)
+
+    def _use(self, s):
+        d = self.data
+        self.version = struct.unpack_from("<H", d, s + 4)[0]
+        _ppb, psize, _blocks = struct.unpack_from("<III", d, s + 16)
+        if psize != EFS2_PAGE:
+            return f"page size {psize}"
+        npp, _depth, snodes, nreg = struct.unpack_from("<HHHH", d, s + 0xC0)
+        if not (0 < npp <= 1024 and 0 < snodes <= 1024 and nreg <= 64):
+            return "nand_info out of range"
+        self.npp, self.snodes = npp, snodes
+        self.tlist = struct.unpack_from("<%dI" % snodes, d, s + 0xC8 + 4 * nreg + 8)
+        for c in [8, 3, 5, 2, 4, 6, 7] + list(range(len(self.tlist) * npp)):
+            pg = self.cluster(c)
+            if pg is not None and pg[:4] == EFS2_INFO_MAGIC:
+                self.info_cluster = c
+                self.root = struct.unpack_from("<I", pg, 20)[0]
+                return "ok"
+        return "no info block"
+
+    def inode(self, ino):
+        pg = self.cluster(ino >> 4)
+        if pg is None:
+            return None
+        o = 0x80 * (ino & 0xF)
+        f = struct.unpack_from("<HHIIHHIIIII", pg, o)
+        return dict(mode=f[0], size=f[3], blocks=f[7], mtime=f[8], ctime=f[9], atime=f[10],
+                    direct=struct.unpack_from("<13I", pg, o + 0x40),
+                    indirect=struct.unpack_from("<3I", pg, o + 0x74))
+
+    def file_clusters(self, nd):
+        """(data clusters in order, pointer clusters read)"""
+        out, meta = [x for x in nd["direct"] if x != EFS2_NONE], [0]
+        def walk(c, depth, guard):
+            if guard > 3:
+                return
+            meta[0] += 1
+            pg = self.cluster(c)
+            if pg is None:
+                return
+            for x in struct.unpack("<512I", pg):
+                if x == EFS2_NONE:
+                    continue
+                if depth == 1:
+                    out.append(x)
+                else:
+                    walk(x, depth - 1, guard + 1)
+        for k, ind in enumerate(nd["indirect"]):
+            if ind != EFS2_NONE:
+                walk(ind, k + 1, 0)
+        return out, meta[0]
+
+    def _walk(self, head):
+        seen, c, recs = set(), head, []
+        while c is not None and c != EFS2_NONE and c not in seen:
+            seen.add(c)
+            pg = self.cluster(c)
+            if pg is None:
+                break
+            nxt, used = struct.unpack_from("<IH", pg, 4)
+            data, off = pg[18:18 + used], 0
+            while off + 2 <= len(data):
+                fl, ml = data[off], data[off + 1]
+                off += 2
+                fd = data[off:off + fl]; off += fl
+                md = data[off:off + ml]; off += ml
+                if len(fd) >= 5 and fd[:1] == b"d":
+                    recs.append((struct.unpack_from("<I", fd, 1)[0], fd[5:], md))
+            c = nxt
+        return recs, len(seen)
+
+    def _records(self):
+        nodes, pointed = {}, set()
+        for c in range(len(self.tlist) * self.npp):
+            pg = self.cluster(c)
+            if pg is None:
+                continue
+            prev, nxt, used = struct.unpack_from("<IIH", pg, 0)
+            if 0 < used <= EFS2_PAGE - 18 and pg[20:21] == b"d":
+                n, off, data = 0, 0, pg[18:18 + used]
+                while off + 2 <= len(data):
+                    off += 2 + data[off] + data[off + 1]
+                    n += 1
+                nodes[c] = (prev, nxt, n)
+                pointed.add(nxt)
+        heads = [c for c, (prev, _n, _r) in nodes.items() if prev == EFS2_NONE or c not in pointed]
+        # records reachable from each node, each node counted once (loops cut),
+        # so a partition with thousands of stale chain starts stays linear
+        total = {}
+        for start in nodes:
+            path, c = [], start
+            while c in nodes and c not in total and c not in path:
+                path.append(c)
+                c = nodes[c][1]
+            tail = total.get(c, 0)
+            for x in reversed(path):
+                tail += nodes[x][2]
+                total[x] = tail
+        best = self._walk(max(heads, key=lambda h: total.get(h, 0))) if heads else ([], 0)
+        self.records, self.nodes_walked = best
+        if not self.records:
+            raise ValueError("no EFS2 directory records")
+
+    def block_check(self, limit=None):
+        """(files whose data + pointer clusters equal the inode's block count, files checked)"""
+        ok = n = 0
+        for _p, _nm, md in self.records:
+            if md[:1] != b"i" or (limit and n >= limit):
+                continue
+            nd = self.inode(struct.unpack_from("<I", md, 1)[0])
+            if nd is None or nd["mode"] & S_IFMT == S_IFDIR:
+                continue
+            n += 1
+            cl, meta = self.file_clusters(nd)
+            ok += len(cl) + meta == nd["blocks"]
+        return ok, n
+
+
+_EFS2_CACHE = {}
+
+
+def efs2_open(fh, base, size):
+    """The best-reading Efs2Volume for the raw NAND dump in this region (its
+    layout chosen by the block check), or None. Cached per region."""
+    key = (id(fh), base, size)
+    if key in _EFS2_CACHE and _EFS2_CACHE[key][0] is fh:
+        return _EFS2_CACHE[key][1]
+    best = None
+    try:
+        best = _efs2_best(fh, base, size)
+    except (OSError, ValueError, struct.error, MemoryError):
+        best = None                                  # never let a foreign image break identification
+    vol = best[1] if best else None
+    _EFS2_CACHE[key] = (fh, vol)
+    return vol
+
+
+def _efs2_best(fh, base, size):
+    """(score, Efs2Volume) for the layout that reads best, or None"""
+    best = None
+    if size and size % EFS2_RAW_PAGE == 0 and size >= 64 * EFS2_RAW_PAGE * 4:
+        probe = read_at(fh, base, min(size, 4096 * EFS2_RAW_PAGE))
+        tail = min(size, 64 * 64 * EFS2_RAW_PAGE)
+        if EFS2_PT_MAGIC[:4] in probe or EFS2_SUPER in read_at(fh, base + size - tail, tail):
+            for name, runs in EFS2_LAYOUTS:
+                view = NandRunsView(fh, base, size, runs, name)
+                part = _efs2_partition(view)
+                if not part:
+                    continue
+                try:
+                    vol = Efs2Volume(view, *part)
+                except (ValueError, struct.error):
+                    continue
+                ok, n = vol.block_check(limit=400)
+                score = (ok / n if n else 0.0, len(vol.records))
+                vol.check = (ok, n)
+                if best is None or score > best[0]:
+                    best = (score, vol)
+                if n >= 50 and ok / n > 0.98:
+                    break
+    return best
+
+
+def identify_efs2(fh, base, size):
+    """Return ("efs2", lines) when the region is a raw NAND dump whose Qualcomm
+    partition table names an EFS2 partition that reads: a superblock, its page
+    table, the info block, the directory records, and files whose data and
+    pointer clusters equal their inodes' block counts."""
+    vol = efs2_open(fh, base, size)
+    if vol is None:
+        return None
+    ok, n = vol.check
+    if n == 0 or ok / n < 0.9:
+        return None
+    return "efs2", [
+        f"NAND         a raw dump: 2048-byte pages + 64 spare bytes, layout {vol.layout}, "
+        "read with the spare stripped",
+        (f"partition    EFS2, blocks {vol.start}..{vol.start + vol.length - 1} "
+         "(from the Qualcomm partition table)") if vol.start == vol.table_start else
+        (f"partition    EFS2 from block {vol.start} in this dump; the partition table says "
+         f"{vol.table_start}: {vol.table_start - vol.start} block(s) earlier, as when a reader "
+         "skips bad blocks (the page table lines up only there)"),
+        *([f"bad blocks   skipped by the reader inside EFS2 before EFS2 block(s) "
+           f"{', '.join(map(str, vol.skips))}; the blocks after each are placed back"] if vol.skips else []),
+        f"superblock   version 0x{vol.version:X}, age 0x{vol.age:X}, "
+        f"{len(vol.tried)} cop{'y' if len(vol.tried) == 1 else 'ies'} scored, the most consistent used",
+        f"directory    {len(vol.records)} records in {vol.nodes_walked} nodes; root inode 0x{vol.root:X}",
+        f"block check  {ok} of {n} sampled files: data + pointer clusters = inode block count",
+    ]
+
+
+class Efs2Walker:
+    """The files of an EFS2 partition. A node is an inode number, or for a
+    small file held inline in its directory record, -(index + 1)."""
+
+    def __init__(self, fh, base, size):
+        vol = efs2_open(fh, base, size)
+        if vol is None:
+            raise ValueError("not an EFS2 NAND dump")
+        self.vol, self.root = vol, vol.root
+        self._children, self._inline, self._dirs = {}, {}, set()
+        for parent, nm, md in vol.records:
+            if nm in (b"", b"\0"):
+                continue
+            name = nm.decode("utf-8", "replace")
+            if md[:1] == b"i":
+                node = struct.unpack_from("<I", md, 1)[0]
+                nd = vol.inode(node)
+                if nd and nd["mode"] & S_IFMT == S_IFDIR:
+                    self._dirs.add(node)
+            elif md[:1] == b"n" and len(md) >= 3:
+                node = -(len(self._inline) + 1)
+                self._inline[node] = (struct.unpack_from("<H", md, 1)[0], md[3:])
+            else:
+                continue
+            self._children.setdefault(parent, []).append((name, node))
+
+    def listdir(self, node):
+        return list(self._children.get(node, []))
+
+    def entry(self, node):
+        if node in self._inline:
+            mode, data = self._inline[node]
+            return (S_IFREG | (mode & 0o7777), len(data), 0)
+        if node == self.root and node not in self._dirs:
+            return (S_IFDIR | 0o755, 0, 0)
+        nd = self.vol.inode(node)
+        if nd is None:
+            return None
+        mode = nd["mode"]
+        if mode & S_IFMT == 0:
+            mode |= S_IFREG
+        size = 0 if mode & S_IFMT == S_IFDIR else nd["size"]
+        return (mode, size, nd["mtime"])
+
+    def times(self, node):
+        if node in self._inline:
+            return None
+        nd = self.vol.inode(node)
+        if nd is None:
+            return None
+        return {"modified": (nd["mtime"], 0), "accessed": (nd["atime"], 0),
+                "changed": (nd["ctime"], 0), "created": None}
+
+    def read_file(self, node, size):
+        if node in self._inline:
+            yield self._inline[node][1][:size]
+            return
+        nd = self.vol.inode(node)
+        if nd is None:
+            return
+        want = min(size, nd["size"]) if size is not None else nd["size"]
+        cl, _meta = self.vol.file_clusters(nd)
+        for c in cl:
+            if want <= 0:
+                break
+            pg = self.vol.cluster(c) or b"\0" * EFS2_PAGE
+            yield pg[:want]
+            want -= len(pg[:want])
+
 
 
 # ---------------------------------------------------------------------------
@@ -19223,7 +19886,7 @@ class Jffs2Walker:
                 good = trial.stats["inode"] + trial.stats["dirent"]
                 if trial.stats["bad"] < best[1] and good >= best[0]:
                     best = (good, trial.stats["bad"], trial)
-                    trial.nand = (page, spare)
+                    trial.nand = view.geometry
             if best[2] is not None:
                 self.__dict__.update(best[2].__dict__)
         self._resolved = {}
@@ -19875,7 +20538,7 @@ def jffs2_filesystems(fh, base, size):
 
     def image_offset(view_off):
         if w.nand:
-            pg, spare = w.nand
+            pg, spare = w.nand[:2]
             return (view_off // pg) * (pg + spare)
         return view_off
     # Each piece opens at the first unit holding its own nodes, so a piece holds
@@ -19953,7 +20616,7 @@ def identify_jffs2(fh, base, size=None):
                 continue
             rank = (trial.stats["inode"] + trial.stats["dirent"], -trial.stats["bad"])
             if best is None or rank > best[0]:
-                trial.nand = (page, spare)
+                trial.nand = view.geometry
                 best = (rank, trial)
         if best is None:
             return None
@@ -19965,8 +20628,7 @@ def identify_jffs2(fh, base, size=None):
     comps = sorted(k[6:] for k, v in s.items() if k.startswith("compr_") and v)
     lines = [
         f"byte order   {'little' if w.endian == '<' else 'big'} endian",
-    ] + ([f"NAND         a raw dump: {w.nand[0]}-byte pages each followed by {w.nand[1]} "
-          "spare bytes, read with the spare stripped"] if w.nand else []) + [
+    ] + ([f"NAND         {nand_words(w.nand)}"] if w.nand else []) + [
         f"nodes        {s['valid']:,} with a valid header: {s['inode']:,} inode, "
         f"{s['dirent']:,} directory entry, {s['obsolete']:,} marked obsolete",
         f"entries      {w.linked:,} name{'' if w.linked == 1 else 's'} linked from the root, "
@@ -20403,7 +21065,7 @@ class UbiWalker:
                 except UbiUnreadable:
                     continue
                 if trial.vtbl_ok:
-                    self.ubi, self.nand = trial, (page, spare)
+                    self.ubi, self.nand = trial, view.geometry
                     break
         # A dump that ends inside a page is a whole number of pages in no geometry.
         # Each is tried again over the whole pages that are there, and the part of a
@@ -20616,8 +21278,7 @@ def identify_ubi(fh, base, size=None):
         f"image_seq    {u.image_seq:#010x}",
     ]
     if w.nand:
-        lines.insert(0, f"NAND         a raw dump: {w.nand[0]}-byte pages each followed by "
-                        f"{w.nand[1]} spare bytes, read with the spare stripped")
+        lines.insert(0, f"NAND         {nand_words(w.nand)}")
     for vol, view, walker, kind in w.inner:
         lines.append(f"volume {vol['id']:<5} {vol['name'] or '(no name)'}: "
                      f"{UBI_VOL_NAMES.get(vol['type'], 'unknown')}, {human(view.size)}, {kind}"
@@ -28334,6 +28995,8 @@ def walker_for(kind, fh, base, size=None):
         return HfsPlusWalker(fh, base, size)
     if kind == "apfs":
         return ApfsWalker(fh, base)
+    if kind == "efs2":
+        return _cached_walker(fh, base, size, kind, lambda: Efs2Walker(fh, base, size))
     if kind == "efs":
         return EfsWalker(fh, base, size)
     if kind == "qnx4":
@@ -42596,6 +43259,12 @@ def _identify_fs(fh, base, size=None):
     if q4:
         return q4
 
+    # Qualcomm EFS2 in a raw NAND dump: accepted only when its partition table,
+    # superblock, page table, directory records and per-file block counts all read.
+    found = identify_efs2(fh, base, size)
+    if found:
+        return found
+
     # The Linux flash filesystems next, for the same reason: each is accepted
     # only on a structure it checks (a SquashFS superblock that reads back to a
     # root directory, a UBI or UBIFS header whose CRC holds, a JFFS2 node whose
@@ -47804,7 +48473,7 @@ def main(path, scan_limit_mib=256, do_list=False, list_depth=2, list_max=400,
                                              filesystem=kind)
 
                 if kind in ("fat32", "fat16", "fat12", "exfat", "ntfs", "refs", "f2fs", "hfs+", "hfsx", "apfs",
-                            "etfs", "efs", "qnx4", "squashfs", "jffs2", "ubi",
+                            "etfs", "efs", "efs2", "qnx4", "squashfs", "jffs2", "ubi",
                             "ubifs", "yaffs1", "yaffs2", "xfs", "btrfs") + CFG_KINDS and wanted:
                     if do_list:
                         print(f"        CONTENTS  (depth {list_depth})")
@@ -62719,18 +63388,33 @@ def self_test():
             import gzip as _gz, io as _io, random as _rnd, hashlib as _hl
             r = _rnd.Random(11)
 
-            def _with_oob(data, page=2048, spare=64):
+            def _with_oob(data, page=2048, spare=64, cw=0):
+                # cw: spare split after each cw-byte codeword (Qualcomm layout)
                 out = bytearray()
                 for at in range(0, len(data), page):
                     pg = data[at:at + page].ljust(page, b"\xff")
-                    out += pg + b"\xff\xff" + (r.randbytes(spare - 2) if pg.strip(b"\xff")
-                                                 else b"\xff" * (spare - 2))
+                    used = bool(pg.strip(b"\xff"))
+                    if not cw:
+                        out += pg + b"\xff\xff" + (r.randbytes(spare - 2) if used
+                                                     else b"\xff" * (spare - 2))
+                        continue
+                    k = page // cw
+                    for c in range(k):
+                        s = spare // k
+                        out += pg[c * cw:(c + 1) * cw] + (r.randbytes(s) if used else b"\xff" * s)
                 return bytes(out)
 
-            for label, raw, prefix, lst in (
-                    ("UBI", _gz.open(ubf, "rb").read(), "rootfs_data/", "ubifs.src.sha256"),
-                    ("JFFS2", padto(_gz.open(jff, "rb").read(), 65536), "", "jffs2.src.sha256")):
-                dump = _with_oob(raw)
+            for label, raw, prefix, lst, cw, want_geo in (
+                    ("UBI", _gz.open(ubf, "rb").read(), "rootfs_data/", "ubifs.src.sha256",
+                     0, (2048, 64)),
+                    ("JFFS2", padto(_gz.open(jff, "rb").read(), 65536), "", "jffs2.src.sha256",
+                     0, (2048, 64)),
+                    ("UBI (spare after each 512-byte codeword)", _gz.open(ubf, "rb").read(),
+                     "rootfs_data/", "ubifs.src.sha256", 512, (2048, 64, 512)),
+                    ("JFFS2 (spare after each 512-byte codeword)",
+                     padto(_gz.open(jff, "rb").read(), 65536), "", "jffs2.src.sha256",
+                     512, (2048, 64, 512))):
+                dump = _with_oob(raw, cw=cw)
                 vols = volumes(_io.BytesIO(dump), len(dump))
                 w = vols[0].get("walker") if len(vols) == 1 else None
                 want = {}
@@ -62743,11 +63427,206 @@ def self_test():
                 okn = sum(1 for pth, digest in want.items() if pth in got and _hl.sha256(
                     b"".join(w.read_file(*got[pth]))).hexdigest() == digest)
                 geo = getattr(w, "nand", None)
-                ocond = okn == len(want) and geo == (2048, 64)
+                ocond = okn == len(want) and geo == want_geo
                 if not ocond:
                     ok = False
                 print(f"  [{'PASS' if ocond else 'FAIL'}] {label} in a raw NAND dump with its "
                       f"spare bytes: geometry found as {geo}, {okn} of {len(want)} files match")
+
+        # Qualcomm EFS2 in a raw NAND dump. No public EFS2 image exists and the
+        # phone the reader was written from holds personal data, so an image is
+        # built here from the rules documented above identify_efs2: partition
+        # table, superblock, page table, info block, inodes and one directory
+        # node. It holds a folder, a file needing a single-indirect cluster, a
+        # one-cluster file and a file held inline in its directory record. It is
+        # then laid out as raw 2112-byte pages twice, in the Qualcomm 464+2+48
+        # layout and in the 512+16 one, and each must be identified as EFS2,
+        # read with its own layout, and give every file back byte for byte with
+        # its times. A control with the info block removed must not be taken.
+        import random as _rnd
+        def _efs2_image(drop_info=False):
+            r = _rnd.Random(2032)
+            P, N, BLK = 2048, 0xFFFFFFFF, 64
+            nblocks, efs_start = 40, 8
+            data = bytearray(b"\xff" * (nblocks * BLK * P))
+            pt = EFS2_PT_MAGIC + struct.pack("<II", 3, 2)
+            for nm, st, ln in ((b"0:FW", 0, 8), (b"EFS2", efs_start, N)):
+                pt += b"\x01\x00" + nm.ljust(14, b"\0") + struct.pack("<II", st, ln) + b"\xff\x01\x00\x00"
+            data[BLK * P:BLK * P + len(pt)] = pt                     # table in block 1
+            base = efs_start * BLK * P
+            pages = list(range(10, 2000)); r.shuffle(pages)
+            cmap = {}
+            def put(cluster, blob):
+                pg = pages.pop(); cmap[cluster] = pg
+                o = base + pg * P; data[o:o + P] = bytes(blob).ljust(P, b"\0")[:P]
+            big = bytes(r.randrange(256) for _ in range(20 * P - 100))
+            small = b"small file contents\n" * 9
+            inline = b"key=value\n"
+            T1, T2, T3 = 1500000000, 1600000000, 1700000000
+            def inode(mode, size, blocks, direct, ind1=N):
+                d = (list(direct) + [N] * 13)[:13]
+                return (struct.pack("<HHIIHHIIIII", mode, 1, 0, size, 0, 0, 0, blocks, T1, T2, T3)
+                        + b"\0" * 28 + struct.pack("<13I", *d) + struct.pack("<3I", ind1, N, N))
+            big_cl = list(range(100, 120))
+            ino = bytearray(b"\0" * P)
+            ino[0:128] = inode(0x41ED, 0, 0, [])                          # 0x90 root
+            ino[128:256] = inode(0x41ED, 0, 0, [])                        # 0x91 docs/
+            ino[256:384] = inode(0x81A4, len(big), 21, big_cl[:13], 120)  # 0x92 big.bin
+            ino[384:512] = inode(0x81A4, len(small), 1, [130])            # 0x93 small.txt
+            put(9, ino)
+            if not drop_info:
+                put(8, EFS2_INFO_MAGIC + struct.pack("<IIIII", 6, N, 0, 0, 0x90))
+            for k, c in enumerate(big_cl):
+                put(c, big[k * P:(k + 1) * P])
+            put(120, struct.pack("<512I", *(big_cl[13:] + [N] * (512 - 7))))
+            put(130, small)
+            def rec(parent, name, meta):
+                f = b"d" + struct.pack("<I", parent) + name
+                return bytes([len(f), len(meta)]) + f + meta
+            recs = (rec(0x90, b"", b"i" + struct.pack("<I", 0x90))
+                    + rec(0x90, b"docs", b"i" + struct.pack("<I", 0x91))
+                    + rec(0x91, b"big.bin", b"i" + struct.pack("<I", 0x92))
+                    + rec(0x90, b"small.txt", b"i" + struct.pack("<I", 0x93))
+                    + rec(0x91, b"inline.cfg", b"n" + struct.pack("<H", 0o644) + inline))
+            put(7, struct.pack("<IIHHIBB", N, N, len(recs), 0, 0, 0, 0) + recs)
+            table = [N] * 512
+            for c, pg in cmap.items(): table[c] = pg
+            tpg = pages.pop()
+            data[base + tpg * P:base + tpg * P + P] = struct.pack("<512I", *table)
+            sb = (struct.pack("<IHH", 0x53000000, 0x2D, 5) + EFS2_SUPER + struct.pack("<III", BLK, P, nblocks - efs_start)
+                  + b"\0" * (0xC0 - 28) + struct.pack("<HHHH", 512, 1, 1, 0) + struct.pack("<II", 0, 0)
+                  + struct.pack("<I", tpg))
+            spg = pages.pop()
+            data[base + spg * P:base + spg * P + len(sb)] = sb
+            want = {"docs/big.bin": big, "small.txt": small, "docs/inline.cfg": inline}
+            return bytes(data), want
+        def _efs2_raw(data, runs):
+            r = _rnd.Random(7)
+            out = bytearray()
+            for p in range(len(data) // 2048):
+                page, pg, o = bytearray(r.randbytes(2112)), data[p * 2048:(p + 1) * 2048], 0
+                for s, n in runs:
+                    page[s:s + n] = pg[o:o + n]; o += n
+                out += page
+            return bytes(out)
+        efs2_data, efs2_want = _efs2_image()
+        for lname, runs in EFS2_LAYOUTS[:2]:
+            raw = _efs2_raw(efs2_data, runs)
+            efh = io.BytesIO(raw)
+            kind, _lines = identify_fs(efh, 0, len(raw))
+            got, times_ok = {}, False
+            if kind == "efs2":
+                ew = walker_for("efs2", efh, 0, len(raw))
+                for pth, node, sz, mt in collect(ew, ew.root):
+                    got[pth] = b"".join(ew.read_file(node, sz))
+                t = ew.times(dict((p, n) for p, n, _s, _m in collect(ew, ew.root))["docs/big.bin"])
+                times_ok = t["modified"] == (1500000000, 0) and t["changed"] == (1600000000, 0) \
+                    and t["accessed"] == (1700000000, 0)
+                used = ew.vol.layout
+            else:
+                used = None
+            econd = kind == "efs2" and got == efs2_want and times_ok and used == lname
+            if not econd:
+                ok = False
+            print(f"  [{'PASS' if econd else 'FAIL'}] EFS2 in a raw NAND dump ({lname}): identified as "
+                  f"{kind}, read with layout '{used}', {sum(got.get(k) == v for k, v in efs2_want.items())} "
+                  f"of {len(efs2_want)} files byte for byte (indirect, plain and inline), times "
+                  f"{'match' if times_ok else 'WRONG'}")
+        ctrl_data, _w = _efs2_image(drop_info=True)
+        ctrl = _efs2_raw(ctrl_data, EFS2_LAYOUTS[0][1])
+        ckind = identify_fs(io.BytesIO(ctrl), 0, len(ctrl))[0]
+        if ckind == "efs2":
+            ok = False
+        print(f"  [{'PASS' if ckind != 'efs2' else 'FAIL'}] an EFS2 image without its info block is not "
+              f"taken for EFS2 (identified as {ckind})")
+
+        # Bad blocks skipped by the reader (a programmer's NAND_Skip mode): every
+        # block after a skipped one sits one block earlier in the dump. An image
+        # is built with its content at known EFS2 blocks (2 and 12: two linked
+        # directory nodes, two superblock copies each naming its own copy of the
+        # page table), then one raw block is removed before EFS2 and one inside
+        # it, in the empty stretch between, and the dump padded back to size.
+        # EFS2 must be found one block early, the inner skip placed between the
+        # blocks of evidence, and every file read back byte for byte.
+        def _efs2_badblock_image():
+            r = _rnd.Random(4471)
+            P, N, BLK = 2048, 0xFFFFFFFF, 64
+            nblocks, efs_start = 48, 8
+            data = bytearray(b"\xff" * (nblocks * BLK * P))
+            pt = EFS2_PT_MAGIC + struct.pack("<II", 3, 2)
+            for nm, st, ln in ((b"0:FW", 0, 8), (b"EFS2", efs_start, N)):
+                pt += b"\x01\x00" + nm.ljust(14, b"\0") + struct.pack("<II", st, ln) + b"\xff\x01\x00\x00"
+            data[BLK * P:BLK * P + len(pt)] = pt
+            base = efs_start * BLK * P
+            cmap = {}
+            def at(page, blob):
+                o = base + page * P; data[o:o + P] = bytes(blob).ljust(P, b"\0")[:P]
+            def put(cluster, page, blob):
+                cmap[cluster] = page; at(page, blob)
+            big = bytes(r.randrange(256) for _ in range(20 * P - 100))
+            small = b"small file contents\n" * 9
+            inline = b"key=value\n"
+            def inode(mode, size, blocks, direct, ind1=N):
+                dd = (list(direct) + [N] * 13)[:13]
+                return (struct.pack("<HHIIHHIIIII", mode, 1, 0, size, 0, 0, 0, blocks, 1500000000,
+                                    1600000000, 1700000000)
+                        + b"\0" * 28 + struct.pack("<13I", *dd) + struct.pack("<3I", ind1, N, N))
+            big_cl = list(range(100, 120))
+            ino = bytearray(b"\0" * P)
+            ino[0:128] = inode(0x41ED, 0, 0, [])
+            ino[128:256] = inode(0x41ED, 0, 0, [])
+            ino[256:384] = inode(0x81A4, len(big), 21, big_cl[:13], 120)
+            ino[384:512] = inode(0x81A4, len(small), 1, [130])
+            b2, b12 = 2 * BLK, 12 * BLK
+            put(8, b2, EFS2_INFO_MAGIC + struct.pack("<IIIII", 6, N, 0, 0, 0x90))
+            put(9, b2 + 1, ino)
+            for k, c in enumerate(big_cl):
+                put(c, b2 + 4 + k, big[k * P:(k + 1) * P])
+            put(120, b2 + 24, struct.pack("<512I", *(big_cl[13:] + [N] * (512 - 7))))
+            put(130, b2 + 25, small)
+            def rec(parent, name, meta):
+                f = b"d" + struct.pack("<I", parent) + name
+                return bytes([len(f), len(meta)]) + f + meta
+            ra = (rec(0x90, b"", b"i" + struct.pack("<I", 0x90))
+                  + rec(0x90, b"docs", b"i" + struct.pack("<I", 0x91))
+                  + rec(0x91, b"big.bin", b"i" + struct.pack("<I", 0x92)))
+            rb = (rec(0x90, b"small.txt", b"i" + struct.pack("<I", 0x93))
+                  + rec(0x91, b"inline.cfg", b"n" + struct.pack("<H", 0o644) + inline))
+            put(7, b2 + 2, struct.pack("<IIHHIBB", N, 10, len(ra), 0, 0, 0, 0) + ra)      # node A -> B
+            put(10, b12, struct.pack("<IIHHIBB", 7, N, len(rb), 0, 0, 0, 0) + rb)         # node B <- A
+            table = [N] * 512
+            for c, pg in cmap.items(): table[c] = pg
+            for k, (tpg, spg, age) in enumerate(((b12 + 1, b12 + 3, 5), (b12 + 2, b12 + 4, 6))):
+                at(tpg, struct.pack("<512I", *table))
+                sb = (struct.pack("<IHH", 0x53000000, 0x2D, age) + EFS2_SUPER
+                      + struct.pack("<III", BLK, P, nblocks - efs_start)
+                      + b"\0" * (0xC0 - 28) + struct.pack("<HHHH", 512, 1, 1, 0) + struct.pack("<II", 0, 0)
+                      + struct.pack("<I", tpg))
+                at(spg, sb)
+            want = {"docs/big.bin": big, "small.txt": small, "docs/inline.cfg": inline}
+            return bytes(data), want
+        bb_data, bb_want = _efs2_badblock_image()
+        bb_raw = _efs2_raw(bb_data, EFS2_LAYOUTS[0][1])
+        RB = 64 * EFS2_RAW_PAGE
+        drop = (3, 8 + 6)              # chip block 3 (before EFS2), EFS2 block 6 (empty stretch)
+        bb_raw = b"".join(bb_raw[b * RB:(b + 1) * RB] for b in range(len(bb_raw) // RB) if b not in drop)
+        bb_raw += b"\xff" * (RB * len(drop))
+        bfh = io.BytesIO(bb_raw)
+        bkind = identify_fs(bfh, 0, len(bb_raw))[0]
+        bgot, bstart, bskips = {}, None, None
+        if bkind == "efs2":
+            bw = walker_for("efs2", bfh, 0, len(bb_raw))
+            for pth, node, sz, _mt in collect(bw, bw.root):
+                bgot[pth] = b"".join(bw.read_file(node, sz))
+            bstart, bskips = bw.vol.start, bw.vol.skips
+        bcond = (bkind == "efs2" and bgot == bb_want and bstart == 7
+                 and bskips is not None and len(bskips) == 1 and 3 <= bskips[0] <= 12)
+        if not bcond:
+            ok = False
+        print(f"  [{'PASS' if bcond else 'FAIL'}] EFS2 read past bad blocks skipped by the reader (one before "
+              f"EFS2, one inside): identified as {bkind}, EFS2 found at block {bstart} (want 7), inner skip "
+              f"placed before block(s) {bskips} (want one, between blocks 3 and 12), "
+              f"{sum(bgot.get(k) == v for k, v in bb_want.items())} of {len(bb_want)} files byte for byte")
 
         # The controls. Two bits of one byte of one file's stored bytes are
         # flipped in each family's uncompressed image, and exactly that file must
