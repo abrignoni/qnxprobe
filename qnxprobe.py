@@ -19666,7 +19666,9 @@ class Efs2Walker:
             return (S_IFDIR | 0o755, 0, 0)
         nd = self.vol.inode(node)
         if nd is None:
-            return None
+            # an unmapped inode that the directory records name as a parent is a
+            # folder: it is walked, and only its own metadata is missing
+            return (S_IFDIR, 0, 0) if node in self._children else None
         if self.vol.inode_why(node):
             # the inode may be a neighbour's, so nothing is taken from it: a folder
             # the directory records name is still walked, and a file is left to
@@ -19739,9 +19741,9 @@ class Efs2Walker:
         out = []
         for par, lst in self._children.items():
             for nm, n in lst:
-                if n < 0 or (self.vol.inode(n) is not None
-                              and (n in self._dirs or not self.vol.inode_why(n))):
-                    continue
+                if n < 0 or n in self._children or (self.vol.inode(n) is not None
+                                                     and (n in self._dirs or not self.vol.inode_why(n))):
+                    continue                         # a folder the records name is walked, not FAILED
                 parts, at, hops = [nm], par, 0
                 while at != self.root and at in name_of and hops < 4096:
                     parts.append(name_of[at])
@@ -63755,7 +63757,8 @@ def self_test():
         # it, in the empty stretch between, and the dump padded back to size.
         # EFS2 must be found one block early, the inner skip placed between the
         # blocks of evidence, and every file read back byte for byte.
-        def _efs2_badblock_image(gap_block=None, gap_kind="data", overrun=False, stale_next=False):
+        def _efs2_badblock_image(gap_block=None, gap_kind="data", overrun=False, stale_next=False,
+                                 lost_dir=False):
             r = _rnd.Random(4471)
             P, N, BLK = 2048, 0xFFFFFFFF, 64
             nblocks, efs_start = 48, 8
@@ -63811,11 +63814,12 @@ def self_test():
             def rec(parent, name, meta):
                 f = b"d" + struct.pack("<I", parent) + name
                 return bytes([len(f), len(meta)]) + f + meta
+            dk = (150 << 4) if lost_dir else 0x91          # cluster 150 is not in the page table
             ra = (rec(0x90, b"", b"i" + struct.pack("<I", 0x90))
-                  + rec(0x90, b"docs", b"i" + struct.pack("<I", 0x91))
-                  + rec(0x91, b"big.bin", b"i" + struct.pack("<I", 0x92)))
+                  + rec(0x90, b"docs", b"i" + struct.pack("<I", dk))
+                  + rec(dk, b"big.bin", b"i" + struct.pack("<I", 0x92)))
             rb = (rec(0x90, b"small.txt", b"i" + struct.pack("<I", 0x93))
-                  + rec(0x91, b"inline.cfg", b"n" + struct.pack("<H", 0o644) + inline)
+                  + rec(dk, b"inline.cfg", b"n" + struct.pack("<H", 0o644) + inline)
                   + (rec(0x90, b"gap.bin", b"i" + struct.pack("<I", gap_ino)) if gap_block is not None else b""))
             if overrun:
                 # a record whose metadata length runs past the bytes the node holds
@@ -64042,14 +64046,26 @@ def self_test():
         tr_found = identify_fs(io.BytesIO(tr_raw), 0, len(tr_raw))
         tr_ok = tr_found[0] == "efs2" and any(str(ln).startswith("TRUNCATED") and "4,096 blocks" in str(ln)
                                               for ln in (tr_found[1] or []))
+        # a folder whose inode is not mapped is still walked, and is not FAILED
+        ld_data, ld_want = _efs2_badblock_image(lost_dir=True)
+        ld_raw = _efs2_badblock_raw(ld_data)
+        lfh = io.BytesIO(ld_raw)
+        ld_got, ld_failed = {}, None
+        if identify_fs(lfh, 0, len(ld_raw))[0] == "efs2":
+            lw = walker_for("efs2", lfh, 0, len(ld_raw))
+            for pth, node, sz, _mt in collect(lw, lw.root):
+                ld_got[pth] = b"".join(lw.read_file(node, sz))
+            ld_failed = lw.unread_entries()
+        ld_ok = ld_got == ld_want and ld_failed == []
         bdcond = (bd_kinds == [None, None, None, None] and ov_got == ov_want and st_ok and tb_short == 2
-                  and tr_ok)
+                  and tr_ok and ld_ok)
         if not bdcond:
             ok = False
         print(f"  [{'PASS' if bdcond else 'FAIL'}] EFS2 bounds: 32 pages per block identified as {bd_kinds[0]}, "
               f"a table list past its page as {bd_kinds[1]}, version 0x2E as {bd_kinds[2]}, 256 table entries per "
               f"page as {bd_kinds[3]} (want None for all); a partition longer than the dump read and said to be "
-              f"cut ({'yes' if tr_ok else 'NO'}); "
+              f"cut ({'yes' if tr_ok else 'NO'}); a folder with an unmapped inode walked, not FAILED "
+              f"({'yes' if ld_ok else 'NO'}); "
               f"a next link its node does not confirm is not followed ({'yes' if st_ok else 'NO'}); "
               f"{tb_short} of 2 inode files recorded FAILED and read as nothing when their page-table page is "
               f"uncertain; a record running past its "
