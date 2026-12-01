@@ -19027,8 +19027,10 @@ class NandRunsView:
 
 
 def _efs2_partition(view):
-    """(first block, block count) of the EFS2 partition from the Qualcomm
-    partition table in the first 8 MiB of the data, or None"""
+    """(first block, block count, declared count) of the EFS2 partition from the
+    Qualcomm partition table in the first 8 MiB of the data, or None. The
+    declared count is None unless the table gives more blocks than the dump
+    holds, in which case the count is cut to the dump and the table's is kept."""
     head = view.read_pages(0, min(4096, view.size // EFS2_PAGE))
     total = view.size // (64 * EFS2_PAGE)
     i = head.find(EFS2_PT_MAGIC)
@@ -19042,9 +19044,12 @@ def _efs2_partition(view):
                 name = head[o + 2:o + 16].split(b"\0")[0]
                 start, length = struct.unpack_from("<II", head, o + 16)
                 if name.upper().startswith(b"EFS2") and start < total and length >= 1:
-                    if length == EFS2_NONE or start + length > total:
-                        length = total - start
-                    return start, length
+                    declared = None
+                    if length == EFS2_NONE:
+                        length = total - start           # "rest of chip"
+                    elif start + length > total:
+                        declared, length = length, total - start
+                    return start, length, declared
         i = head.find(EFS2_PT_MAGIC, i + 1)
     return None
 
@@ -19054,6 +19059,21 @@ def _efs2_tlist_fits(snodes, nreg):
     nreg region words) ends inside its own page, so no pointer is read from the
     page after it"""
     return 0xC8 + 4 * nreg + 8 + 4 * snodes <= EFS2_PAGE
+
+
+def _efs2_super_fields(d, o):
+    """(version, pages/block, page size, nodes/page, super_nodes, regions) of the
+    superblock at byte o, and None when it is not one this reader mounts:
+    version 0x2D, 64 pages of 2048 bytes per block, 512 page-table entries per
+    page (the stride the block map assumes) and a list of table pages that
+    ends inside its page"""
+    version = struct.unpack_from("<H", d, o + 4)[0]
+    ppb, psize, _blocks = struct.unpack_from("<III", d, o + 16)
+    npp, _depth, snodes, nreg = struct.unpack_from("<HHHH", d, o + 0xC0)
+    if (version == 0x2D and ppb == 64 and psize == EFS2_PAGE and npp == EFS2_PAGE // 4
+            and 0 < snodes <= 1024 and nreg <= 64 and _efs2_tlist_fits(snodes, nreg)):
+        return version, ppb, psize, npp, snodes, nreg
+    return None
 
 
 def _efs2_block_map(d, base, nblocks, maxskip=12):
@@ -19094,8 +19114,9 @@ def _efs2_block_map(d, base, nblocks, maxskip=12):
     vers, newest = {}, (None, -1)
     for o in range(max(0, base - maxskip) * 64 * P, min(len(d), (base + nblocks) * 64 * P) - P + 1, P):
         if d[o + 8:o + 16] != b"EFSSuper": continue
-        npp, _dp, snodes, nreg = struct.unpack_from("<HHHH", d, o + 0xC0)
-        if not (0 < snodes <= 1024 and nreg <= 64 and _efs2_tlist_fits(snodes, nreg)): continue
+        f = _efs2_super_fields(d, o)                 # only a copy the mount would accept votes
+        if f is None: continue
+        snodes, nreg = f[4], f[5]
         lst = struct.unpack_from("<%dI" % snodes, d, o + 0xC8 + 4 * nreg + 8)
         for k, t in enumerate(lst):
             if t < limit: vers.setdefault(k, set()).add(t)
@@ -19216,7 +19237,7 @@ class Efs2Volume:
     table, the directory records and the inodes. Raises ValueError when the
     partition does not read as EFS2."""
 
-    def __init__(self, view, start, length):
+    def __init__(self, view, start, length, declared=None):
         # A reader that skips bad blocks (a programmer's NAND_Skip mode) moves
         # every later block up one position per skipped block, so the partition
         # table's first block can be too high for this dump. The partition is
@@ -19231,6 +19252,7 @@ class Efs2Volume:
         nblk = len(wide) // (64 * EFS2_PAGE)
         bmap, skips, uncertain = _efs2_block_map(wide, span, min(length, nblk - span), max(12, span))
         self.table_start, self.start, self.length = start, start - span + bmap[0], length
+        self.declared = declared
         self.skips = [b for b in skips if b > 0]
         self.uncertain = uncertain
         B = 64 * EFS2_PAGE
@@ -19330,8 +19352,7 @@ class Efs2Volume:
         npp, _depth, snodes, nreg = struct.unpack_from("<HHHH", d, s + 0xC0)
         # a page-table page holds EFS2_PAGE // 4 entries, and the list of
         # table pages must end inside the superblock's page
-        if not (0 < npp <= EFS2_PAGE // 4 and 0 < snodes <= 1024 and nreg <= 64
-                and _efs2_tlist_fits(snodes, nreg)):
+        if _efs2_super_fields(d, s) is None:
             return "nand_info out of range"
         self.npp, self.snodes = npp, snodes
         self.tlist = struct.unpack_from("<%dI" % snodes, d, s + 0xC8 + 4 * nreg + 8)
@@ -19577,6 +19598,8 @@ def identify_efs2(fh, base, size):
     return "efs2", [
         f"NAND         a raw dump: 2048-byte pages + 64 spare bytes, layout {vol.layout}, "
         "read with the spare stripped",
+        *([f"TRUNCATED    the partition table gives EFS2 {vol.declared:,} blocks; this dump holds "
+           f"{vol.length:,} of them, so the rest of the partition is not in it"] if vol.declared else []),
         (f"partition    EFS2, blocks {vol.start}..{vol.start + vol.length - 1} "
          "(from the Qualcomm partition table)") if vol.start == vol.table_start else
         (f"partition    EFS2 from block {vol.start} in this dump; the partition table says "
@@ -63970,12 +63993,14 @@ def self_test():
                     struct.pack_into("<I", out, s0 + 16, value)
                 elif field == "version":
                     struct.pack_into("<H", out, s0 + 4, value)
+                elif field == "npp":
+                    struct.pack_into("<H", out, s0 + 0xC0, value)
                 else:
                     struct.pack_into("<H", out, s0 + 0xC4, value)
                 at_ += 1
             return bytes(out)
         bd_kinds = []
-        for field, value in (("ppb", 32), ("snodes", 1000), ("version", 0x2E)):
+        for field, value in (("ppb", 32), ("snodes", 1000), ("version", 0x2E), ("npp", 256)):
             p_raw = _efs2_raw(_efs2_patch_super(efs2_data, field, value), EFS2_LAYOUTS[0][1])
             bd_kinds.append(identify_fs(io.BytesIO(p_raw), 0, len(p_raw))[0])
         ov_data, ov_want = _efs2_badblock_image(overrun=True)
@@ -64009,11 +64034,22 @@ def self_test():
                         and "page-table page" in (bw.map_shortfall(node) or "")):
                     tb_short += 1
             bw.vol.uncertain = tb_held
-        bdcond = bd_kinds == [None, None, None] and ov_got == ov_want and st_ok and tb_short == 2
+        # a partition the table says is longer than the dump is read, and said to be cut
+        tr_data = bytearray(efs2_data)
+        tr_at = tr_data.find(EFS2_PT_MAGIC) + 16 + 28 + 20      # EFS2 entry's block count
+        struct.pack_into("<I", tr_data, tr_at, 4096)
+        tr_raw = _efs2_raw(bytes(tr_data), EFS2_LAYOUTS[0][1])
+        tr_found = identify_fs(io.BytesIO(tr_raw), 0, len(tr_raw))
+        tr_ok = tr_found[0] == "efs2" and any(str(ln).startswith("TRUNCATED") and "4,096 blocks" in str(ln)
+                                              for ln in (tr_found[1] or []))
+        bdcond = (bd_kinds == [None, None, None, None] and ov_got == ov_want and st_ok and tb_short == 2
+                  and tr_ok)
         if not bdcond:
             ok = False
         print(f"  [{'PASS' if bdcond else 'FAIL'}] EFS2 bounds: 32 pages per block identified as {bd_kinds[0]}, "
-              f"a table list past its page as {bd_kinds[1]}, version 0x2E as {bd_kinds[2]} (want None for all); "
+              f"a table list past its page as {bd_kinds[1]}, version 0x2E as {bd_kinds[2]}, 256 table entries per "
+              f"page as {bd_kinds[3]} (want None for all); a partition longer than the dump read and said to be "
+              f"cut ({'yes' if tr_ok else 'NO'}); "
               f"a next link its node does not confirm is not followed ({'yes' if st_ok else 'NO'}); "
               f"{tb_short} of 2 inode files recorded FAILED and read as nothing when their page-table page is "
               f"uncertain; a record running past its "
