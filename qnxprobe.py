@@ -19319,10 +19319,24 @@ class Efs2Volume:
         p = self.pt(c)
         return None if p == EFS2_NONE else self.page(p)
 
+    def table_uncertain(self, c):
+        """EFS2 block of the page-table page that maps cluster c when that block's
+        place in the dump was guessed, else None"""
+        k = c // self.npp
+        if k < len(self.tlist) and self.tlist[k] != EFS2_NONE and self.tlist[k] // 64 in self.uncertain:
+            return self.tlist[k] // 64
+        return None
+
     def file_page(self, c):
         """(page, None) for a cluster of a file's inode, pointers or data, or
-        (None, why) when it is not mapped or sits in a block whose place in the
-        dump was guessed (see _efs2_block_map)"""
+        (None, why) when it is not mapped, sits in a block whose place in the
+        dump was guessed (see _efs2_block_map), or is mapped by a page-table
+        page that does"""
+        tb = self.table_uncertain(c)
+        if tb is not None:
+            return None, (f"is mapped by a page-table page in EFS2 block {tb}, between a skipped bad "
+                          "block and the nearest blocks that show where it was, so its mapping is "
+                          "not known")
         p = self.pt(c)
         if p == EFS2_NONE:
             return None, "is not mapped to a page by the page table"
@@ -19336,6 +19350,8 @@ class Efs2Volume:
     def _use(self, s):
         d = self.data
         self.version = struct.unpack_from("<H", d, s + 4)[0]
+        if self.version != 0x2D:                     # the only version seen on real hardware
+            return f"version 0x{self.version:X}, not read"
         ppb, psize, _blocks = struct.unpack_from("<III", d, s + 16)
         if psize != EFS2_PAGE:
             return f"page size {psize}"
@@ -19406,14 +19422,20 @@ class Efs2Volume:
     def node_page(self, c):
         """the page of directory node cluster c, or None when it is not mapped
         or sits in a block whose place in the dump was guessed"""
+        if self.table_uncertain(c) is not None:
+            return None
         p = self.pt(c)
         if p == EFS2_NONE or p // 64 in self.uncertain:
             return None
         return self.page(p)
 
-    def _walk(self, head):
-        seen, c, recs = set(), head, []
+    def _walk(self, head, nodes):
+        """records of the chain from head, following next links only to a
+        validated node (see _records) whose previous link names this one"""
+        seen, c, recs, before = set(), head, [], None
         while c is not None and c != EFS2_NONE and c not in seen:
+            if c not in nodes or (before is not None and nodes[c][0] != before):
+                break
             seen.add(c)
             pg = self.node_page(c)
             if pg is None:
@@ -19429,7 +19451,7 @@ class Efs2Volume:
                 md = data[off:off + ml]; off += ml
                 if len(fd) >= 5 and fd[:1] == b"d":
                     recs.append((struct.unpack_from("<I", fd, 1)[0], fd[5:], md))
-            c = nxt
+            before, c = c, nxt
         return recs, len(seen)
 
     def _records(self):
@@ -19457,15 +19479,20 @@ class Efs2Volume:
         # so a partition with thousands of stale chain starts stays linear
         total = {}
         for start in nodes:
-            path, c = [], start
-            while c in nodes and c not in total and c not in path:
+            path, on_path, c = [], set(), start
+            while c in nodes and c not in total and c not in on_path:
                 path.append(c)
-                c = nodes[c][1]
+                on_path.add(c)
+                nxt = nodes[c][1]
+                if nxt in nodes and nodes[nxt][0] != c:
+                    c = None                         # a next link the node it names does not confirm
+                    break
+                c = nxt
             tail = total.get(c, 0)
             for x in reversed(path):
                 tail += nodes[x][2]
                 total[x] = tail
-        best = self._walk(max(heads, key=lambda h: total.get(h, 0))) if heads else ([], 0)
+        best = self._walk(max(heads, key=lambda h: total.get(h, 0)), nodes) if heads else ([], 0)
         self.records, self.nodes_walked = best
         if not self.records:
             raise ValueError("no EFS2 directory records")
@@ -63739,7 +63766,7 @@ def self_test():
         # it, in the empty stretch between, and the dump padded back to size.
         # EFS2 must be found one block early, the inner skip placed between the
         # blocks of evidence, and every file read back byte for byte.
-        def _efs2_badblock_image(gap_block=None, gap_kind="data", overrun=False):
+        def _efs2_badblock_image(gap_block=None, gap_kind="data", overrun=False, stale_next=False):
             r = _rnd.Random(4471)
             P, N, BLK = 2048, 0xFFFFFFFF, 64
             nblocks, efs_start = 48, 8
@@ -63806,7 +63833,12 @@ def self_test():
                 o_rec = rec(0x91, b"overrun.cfg", b"n" + struct.pack("<H", 0o644) + inline)
                 rb += o_rec[:1] + bytes([250]) + o_rec[2:]
             put(7, b2 + 2, struct.pack("<IIHHIBB", N, 10, len(ra), 0, 0, 0, 0) + ra)      # node A -> B
-            put(10, b12, struct.pack("<IIHHIBB", 7, N, len(rb), 0, 0, 0, 0) + rb)         # node B <- A
+            if stale_next:
+                # a node whose previous link does not name B: B's next link to it is damaged
+                rs = rec(0x90, b"stale.txt", b"n" + struct.pack("<H", 0o644) + inline)
+                put(11, b12 + 5, struct.pack("<IIHHIBB", N, N, len(rs), 0, 0, 0, 0) + rs)
+            put(10, b12, struct.pack("<IIHHIBB", 7, 11 if stale_next else N, len(rb), 0, 0, 0, 0)
+                + rb)                                                                     # node B <- A
             table = [N] * 512
             for c, pg in cmap.items(): table[c] = pg
             for k, (tpg, spg, age) in enumerate(((b12 + 1, b12 + 3, 5), (b12 + 2, b12 + 4, 6))):
@@ -63961,12 +63993,14 @@ def self_test():
                 s0 = at_ - 8
                 if field == "ppb":
                     struct.pack_into("<I", out, s0 + 16, value)
+                elif field == "version":
+                    struct.pack_into("<H", out, s0 + 4, value)
                 else:
                     struct.pack_into("<H", out, s0 + 0xC4, value)
                 at_ += 1
             return bytes(out)
         bd_kinds = []
-        for field, value in (("ppb", 32), ("snodes", 1000)):
+        for field, value in (("ppb", 32), ("snodes", 1000), ("version", 0x2E)):
             p_raw = _efs2_raw(_efs2_patch_super(efs2_data, field, value), EFS2_LAYOUTS[0][1])
             bd_kinds.append(identify_fs(io.BytesIO(p_raw), 0, len(p_raw))[0])
         ov_data, ov_want = _efs2_badblock_image(overrun=True)
@@ -63977,11 +64011,32 @@ def self_test():
             ow = walker_for("efs2", ofh, 0, len(ov_raw))
             for pth, node, sz, _mt in collect(ow, ow.root):
                 ov_got[pth] = b"".join(ow.read_file(node, sz))
-        bdcond = bd_kinds == [None, None] and ov_got == ov_want
+        # a next link the node it names does not confirm is not followed
+        st_data, _st_want = _efs2_badblock_image(stale_next=True)
+        st_raw = _efs2_badblock_raw(st_data)
+        sfh2 = io.BytesIO(st_raw)
+        st_paths = []
+        if identify_fs(sfh2, 0, len(st_raw))[0] == "efs2":
+            sw2 = walker_for("efs2", sfh2, 0, len(st_raw))
+            st_paths = [pth for pth, _n, _s, _m in collect(sw2, sw2.root)]
+        st_ok = "docs/big.bin" in st_paths and "small.txt" in st_paths and "stale.txt" not in st_paths
+        # a page-table page in a block marked uncertain maps nothing a file is read from
+        tb_short = 0
+        if bkind == "efs2":
+            tb_held = bw.vol.uncertain
+            bw.vol.uncertain = set(tb_held) | {t // 64 for t in bw.vol.tlist if t != EFS2_NONE}
+            for pth, node, sz, _mt in collect(bw, bw.root):
+                if node >= 0 and b"".join(bw.read_file(node, sz)) == b"" and \
+                        "page-table page" in (bw.map_shortfall(node) or ""):
+                    tb_short += 1
+            bw.vol.uncertain = tb_held
+        bdcond = bd_kinds == [None, None, None] and ov_got == ov_want and st_ok and tb_short == 2
         if not bdcond:
             ok = False
         print(f"  [{'PASS' if bdcond else 'FAIL'}] EFS2 bounds: 32 pages per block identified as {bd_kinds[0]}, "
-              f"a table list past its page as {bd_kinds[1]} (want None for both); a record running past its "
+              f"a table list past its page as {bd_kinds[1]}, version 0x2E as {bd_kinds[2]} (want None for all); "
+              f"a next link its node does not confirm is not followed ({'yes' if st_ok else 'NO'}); "
+              f"{tb_short} of 2 inode files SHORT when their page-table page is uncertain; a record running past its "
               f"node is not listed ({'yes' if 'docs/overrun.cfg' not in ov_got else 'NO'}) and "
               f"{sum(ov_got.get(k) == v for k, v in ov_want.items())} of {len(ov_want)} other files read byte for byte")
 
