@@ -186,10 +186,13 @@ silicon and Intel, and Linux x64 and arm64. Each build runs the self-test, the d
 check, a check that the command line executable extracts every file of the zstd SquashFS
 fixture with the bytes it was built from, and a window liveness check on its own runner
 before it is packaged with
-`SHA256SUMS.txt` and a README. The executables are not code signed; the README
-inside each archive says what Windows SmartScreen and macOS Gatekeeper will ask.
+`SHA256SUMS.txt` and a README. The Windows executables are code signed as Alexis
+Brignoni (earlier releases are not), and each one is run again after signing. The macOS
+and Linux executables are not signed; the README inside each archive says what Gatekeeper
+will ask.
 They are published on the release for a `v*` tag and are otherwise available as
-workflow artifacts.
+workflow artifacts. The Windows artifacts of a pull request, and those named
+`unsigned-windows-*`, are not signed.
 
 ## What a run looks like
 

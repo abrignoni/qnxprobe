@@ -25,9 +25,10 @@ qnxprobe, built as standalone executables
 Both open the image read-only and never write to it. Neither installs anything
 or needs administrator rights. They are built from the same two Python files in
 https://github.com/abrignoni/qnxprobe by the repository's own GitHub Actions
-workflow, and are not code signed:
+workflow. On Windows they are code signed as Alexis Brignoni; on macOS and
+Linux they are not signed:
 
-  Windows   SmartScreen may ask once before running them. Unzip to a local
+  Windows   SmartScreen may still ask once before running them. Unzip to a local
             folder rather than running from a network share.
   macOS     Gatekeeper will refuse a downloaded, unsigned app on first open.
             Right-click (Control-click) the app or the qnxprobe binary and
