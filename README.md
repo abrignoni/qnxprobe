@@ -191,7 +191,8 @@ Brignoni (earlier releases are not), and each one is run again after signing. Th
 and Linux executables are not signed; the README inside each archive says what Gatekeeper
 will ask.
 They are published on the release for a `v*` tag and are otherwise available as
-workflow artifacts.
+workflow artifacts. The Windows artifacts of a pull request, and those named
+`unsigned-windows-*`, are not signed.
 
 ## What a run looks like
 
